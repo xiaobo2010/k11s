@@ -161,6 +161,16 @@ class Settings:
     ollama_param_injection_enabled: bool = True
     ollama_max_inference_params: int = 64
     ollama_default_options: dict[str, object] = field(default_factory=dict)
+    llama_assoc_enabled: bool = False
+    llama_assoc_binary: Path = Path("/usr/local/bin/llama-assoc")
+    llama_assoc_backbone: Path | None = None
+    llama_assoc_sidecar: str = "-"
+    llama_assoc_threads: int = 0
+    llama_assoc_max_body_bytes: int = 1048576
+    llama_assoc_max_prompt_tokens: int = 8192
+    llama_assoc_max_generate_tokens: int = 256
+    llama_assoc_max_total_tokens: int = 40960
+    llama_assoc_max_response_bytes: int = 4194304
     training_enabled: bool = False
     training_dir: Path | None = None
     training_project_dir: Path | None = None
@@ -251,6 +261,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         raise ValueError("非法的 TRAINING_IMAGE")
     render_setup_raw = _env_get(env_map, "BLENDER_RENDER_SETUP", "").strip()
     render_setup = Path(render_setup_raw) if render_setup_raw else (PROJECT_ROOT / "scripts" / "render_setup.py")
+    llama_assoc = _load_llama_assoc_settings(env_map)
 
     return Settings(
         project_root=PROJECT_ROOT,
@@ -373,6 +384,16 @@ def load_settings(env_file: Path | None = None) -> Settings:
             1, min(256, _env_int(env_map, "OLLAMA_MAX_INFERENCE_PARAMS", 64))
         ),
         ollama_default_options=_env_json_object(env_map, "OLLAMA_DEFAULT_OPTIONS"),
+        llama_assoc_enabled=llama_assoc["enabled"],
+        llama_assoc_binary=llama_assoc["binary"],
+        llama_assoc_backbone=llama_assoc["backbone"],
+        llama_assoc_sidecar=llama_assoc["sidecar"],
+        llama_assoc_threads=llama_assoc["threads"],
+        llama_assoc_max_body_bytes=llama_assoc["max_body_bytes"],
+        llama_assoc_max_prompt_tokens=llama_assoc["max_prompt_tokens"],
+        llama_assoc_max_generate_tokens=llama_assoc["max_generate_tokens"],
+        llama_assoc_max_total_tokens=llama_assoc["max_total_tokens"],
+        llama_assoc_max_response_bytes=llama_assoc["max_response_bytes"],
         training_enabled=_env_bool(env_map, "TRAINING_ENABLED", False),
         training_dir=training_dir,
         training_project_dir=training_project_dir,
@@ -440,6 +461,93 @@ def _env_json_object(env_file_map: dict[str, str], name: str) -> dict[str, objec
     if not isinstance(value, dict):
         raise ValueError(f"{name} 必须是 JSON 对象")
     return value
+
+
+def _load_llama_assoc_settings(env_map: dict[str, str]) -> dict[str, object]:
+    enabled = _env_bool(env_map, "LLAMA_ASSOC_ENABLED", False)
+
+    def parse_path(default_value, parser, raw, *, strict: bool):
+        try:
+            return parser(raw)
+        except ValueError:
+            if strict:
+                raise
+            return default_value
+
+    default_binary = Path("/usr/local/bin/llama-assoc")
+    binary = parse_path(
+        default_binary,
+        lambda raw: _parse_required_abs_path(raw, "LLAMA_ASSOC_BINARY"),
+        _env_get(env_map, "LLAMA_ASSOC_BINARY", "/usr/local/bin/llama-assoc"),
+        strict=enabled,
+    )
+    backbone = parse_path(
+        None,
+        lambda raw: _parse_optional_abs_path(raw, "LLAMA_ASSOC_BACKBONE"),
+        _env_get(env_map, "LLAMA_ASSOC_BACKBONE", ""),
+        strict=enabled,
+    )
+    sidecar = parse_path(
+        "-",
+        _parse_sidecar,
+        _env_get(env_map, "LLAMA_ASSOC_SIDECAR", "-"),
+        strict=enabled,
+    )
+
+    def parse_int(name: str, default: int, *, low: int, high: int | None = None) -> int:
+        try:
+            value = _env_int(env_map, name, default)
+        except ValueError:
+            if enabled:
+                raise
+            value = default
+        value = max(low, value)
+        if high is not None:
+            value = min(high, value)
+        return value
+
+    return {
+        "enabled": enabled,
+        "binary": binary,
+        "backbone": backbone,
+        "sidecar": sidecar,
+        "threads": parse_int("LLAMA_ASSOC_THREADS", 0, low=0, high=1024),
+        "max_body_bytes": parse_int("LLAMA_ASSOC_MAX_BODY_BYTES", 1048576, low=256),
+        "max_prompt_tokens": parse_int("LLAMA_ASSOC_MAX_PROMPT_TOKENS", 8192, low=1, high=40960),
+        "max_generate_tokens": parse_int("LLAMA_ASSOC_MAX_GENERATE_TOKENS", 256, low=1, high=4096),
+        "max_total_tokens": parse_int("LLAMA_ASSOC_MAX_TOTAL_TOKENS", 40960, low=2, high=40960),
+        "max_response_bytes": parse_int("LLAMA_ASSOC_MAX_RESPONSE_BYTES", 4194304, low=1024),
+    }
+
+
+def _parse_required_abs_path(raw: str, name: str) -> Path:
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"{name} 不能为空")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{name} 必须是绝对路径")
+    return path
+
+
+def _parse_optional_abs_path(raw: str, name: str) -> Path | None:
+    value = raw.strip()
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{name} 必须是绝对路径")
+    return path
+
+
+def _parse_sidecar(raw: str) -> str:
+    value = raw.strip() or "-"
+    if value == "-":
+        return "-"
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("LLAMA_ASSOC_SIDECAR 必须是绝对路径或 -")
+    return str(path)
 
 
 def _parse_readonly_paths(raw: str) -> tuple[str, ...]:

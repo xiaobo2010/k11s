@@ -51,6 +51,8 @@ class GpuLease:
     _segment_started_at: str = ""
     _is_shared: bool = False
     _vram_budget_mib: int = 0
+    _pending_event: dict[str, object] | None = None
+    _pending_release: dict[str, object] | None = None
 
     def mark_execution_started(self) -> None:
         if self._active_started_mono is None:
@@ -77,23 +79,47 @@ class GpuLease:
         elapsed = elapsed_override if elapsed_override is not None else max(0.0, time.monotonic() - self.acquired_mono)
         target_total = math.ceil(elapsed) if elapsed > 0 else 0
         delta = target_total - self._billed_seconds
-        if delta <= 0:
-            return 0
         ended_at = utc_now_iso(now)
         seg_start = self._segment_started_at or self.started_at
-        self._billed_seconds += delta
-        self._segment_started_at = ended_at
-        self._arbiter.db.add_key_gpu_usage(self.key_id, delta)
-        self._arbiter.db.record_usage_event(
-            kind=self.kind,
-            key_id=self.key_id,
-            job_id=self.job_id,
-            model=self.model,
+        return self._apply_usage_delta(
+            delta=delta,
             status=status,
             started_at=seg_start,
             ended_at=ended_at,
-            gpu_seconds=delta,
         )
+
+    def _flush_pending_event(self) -> None:
+        event = self._pending_event
+        if event is None:
+            return
+        self._arbiter.db.record_usage_event(**event)
+        self._pending_event = None
+
+    def _apply_usage_delta(
+        self,
+        *,
+        delta: int,
+        status: str,
+        started_at: str,
+        ended_at: str,
+    ) -> int:
+        self._flush_pending_event()
+        if delta <= 0:
+            return 0
+        self._arbiter.db.add_key_gpu_usage(self.key_id, delta)
+        self._billed_seconds += delta
+        self._segment_started_at = ended_at
+        self._pending_event = {
+            "kind": self.kind,
+            "key_id": self.key_id,
+            "job_id": self.job_id,
+            "model": self.model,
+            "status": status,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "gpu_seconds": delta,
+        }
+        self._flush_pending_event()
         return delta
 
     def release(
@@ -104,33 +130,40 @@ class GpuLease:
         now: datetime | None = None,
         elapsed_override: float | None = None,
     ) -> int:
-        if self._released:
+        if self._released and self._pending_release is None:
             return 0
-        self._released = True
-        gpu_seconds = 0
-        if bill:
+        pending = self._pending_release
+        if pending is None and bill:
             elapsed = elapsed_override if elapsed_override is not None else max(0.0, time.monotonic() - self.acquired_mono)
             raw_total = max(1, math.ceil(elapsed)) if elapsed > 0 else 1
             target_total = max(self._billed_seconds, raw_total)
-            delta = target_total - self._billed_seconds
-            if delta > 0:
-                ended_at = utc_now_iso(now)
-                seg_start = self._segment_started_at or self.started_at
-                self._billed_seconds += delta
-                self._segment_started_at = ended_at
-                self._arbiter.db.add_key_gpu_usage(self.key_id, delta)
-                self._arbiter.db.record_usage_event(
-                    kind=self.kind,
-                    key_id=self.key_id,
-                    job_id=self.job_id,
-                    model=self.model,
-                    status=status,
-                    started_at=seg_start,
-                    ended_at=ended_at,
-                    gpu_seconds=delta,
-                )
-                gpu_seconds = delta
-        self._arbiter._release_lease(self)
+            seg_start = self._segment_started_at or self.started_at
+            ended_at = utc_now_iso(now)
+            pending = {
+                "status": status,
+                "target_total": target_total,
+                "started_at": seg_start,
+                "ended_at": ended_at,
+            }
+            self._pending_release = pending
+        gpu_seconds = 0
+        try:
+            if pending is not None:
+                delta = int(pending["target_total"]) - self._billed_seconds
+                if delta > 0:
+                    gpu_seconds = self._apply_usage_delta(
+                        delta=delta,
+                        status=str(pending["status"]),
+                        started_at=str(pending["started_at"]),
+                        ended_at=str(pending["ended_at"]),
+                    )
+                else:
+                    self._flush_pending_event()
+                self._pending_release = None
+        finally:
+            if not self._released:
+                self._released = True
+                self._arbiter._release_lease(self)
         return gpu_seconds
 
 

@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app import __version__
 from app.backends.blender import BlenderBackend
 from app.backends.comfyui import ComfyUIBackend
+from app.backends.llama_assoc import LlamaAssocBackend
 from app.backends.ollama import OllamaBackend
 from app.backends.systemd import SystemdController
 from app.backends.training import TrainingBackend
@@ -22,7 +23,7 @@ from app.db import Database
 from app.errors import register_exception_handlers
 from app.gpu import GpuArbiter
 from app.jobs import JobManager
-from app.routers import admin, blender, comfyui, containers, jobs, ollama, public, sso, training
+from app.routers import admin, blender, comfyui, containers, jobs, llama_assoc, ollama, public, sso, training
 from app.transfer import TransferService
 
 
@@ -30,7 +31,7 @@ class BodySizeLimitMiddleware:
     """Limit JSON/proxy request bodies while leaving multipart uploads and Ollama to their own handlers."""
 
     _SKIP_EXACT = {"/v1/blender/jobs", "/v1/comfyui/jobs"}
-    _SKIP_PREFIXES = ("/v1/ollama",)
+    _SKIP_PREFIXES = ("/v1/ollama", "/v1/llama-assoc")
 
     def __init__(
         self,
@@ -136,6 +137,7 @@ def create_app(
     blender_backend = BlenderBackend(cfg)
     comfyui_backend = ComfyUIBackend(cfg, systemd, transport=comfyui_transport)
     ollama_backend = OllamaBackend(cfg, db, arbiter, systemd, transport=ollama_transport)
+    llama_assoc_backend = LlamaAssocBackend(cfg, db, arbiter)
     training_backend = TrainingBackend(cfg, db, runner=training_runner)
     job_manager = JobManager(
         settings=cfg,
@@ -173,6 +175,7 @@ def create_app(
         finally:
             if app_instance.state.container_manager is not None:
                 await app_instance.state.container_manager.stop()
+            await app_instance.state.llama_assoc_backend.close()
             await app_instance.state.job_manager.stop()
             app_instance.state.db.close()
 
@@ -189,6 +192,7 @@ def create_app(
     application.state.blender_backend = blender_backend
     application.state.comfyui_backend = comfyui_backend
     application.state.ollama_backend = ollama_backend
+    application.state.llama_assoc_backend = llama_assoc_backend
     application.state.training_backend = training_backend
     application.state.job_manager = job_manager
     application.state.container_manager = container_manager
@@ -231,6 +235,7 @@ def create_app(
     application.include_router(blender.router)
     application.include_router(comfyui.router)
     application.include_router(ollama.router)
+    application.include_router(llama_assoc.router)
     application.include_router(training.router)
     application.include_router(training.admin_router)
 

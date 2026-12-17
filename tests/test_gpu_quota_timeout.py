@@ -206,6 +206,140 @@ def test_arbiter_handoff_reservation_prevents_double_lease(db: Database) -> None
     asyncio.run(_run())
 
 
+def test_lease_release_usage_failure_frees_arbiter_and_retry_bills_once(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec, _ = make_key(db, gpu_seconds_limit=100)
+    arbiter = GpuArbiter(db)
+    lease = arbiter.try_acquire(kind="ollama", key_id=rec.id, job_id="j1")
+    original_add = db.add_key_gpu_usage
+    calls = 0
+
+    def flaky_add(key_id: str, gpu_seconds: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("inject add_key_gpu_usage failure")
+        original_add(key_id, gpu_seconds)
+
+    monkeypatch.setattr(db, "add_key_gpu_usage", flaky_add)
+
+    with pytest.raises(RuntimeError, match="inject add_key_gpu_usage failure"):
+        lease.release(status="succeeded", bill=True, elapsed_override=2.2)
+
+    assert arbiter.current_lease is None
+    assert arbiter.snapshot_status()["busy"] is False
+    assert lease.billed_seconds == 0
+    fresh = db.get_key_by_id(rec.id)
+    assert fresh is not None
+    assert fresh.gpu_seconds_used == 0
+    assert db.get_usage_summary()["total_usage_events"] == 0
+
+    assert lease.release(status="succeeded", bill=True, elapsed_override=99.0) == 3
+
+    fresh = db.get_key_by_id(rec.id)
+    assert fresh is not None
+    assert fresh.gpu_seconds_used == 3
+    summary = db.get_usage_summary()
+    assert summary["total_gpu_seconds"] == 3
+    assert summary["total_usage_events"] == 1
+    assert lease.billed_seconds == 3
+
+    assert lease.release(status="succeeded", bill=True, elapsed_override=99.0) == 0
+    fresh = db.get_key_by_id(rec.id)
+    assert fresh is not None
+    assert fresh.gpu_seconds_used == 3
+    assert db.get_usage_summary()["total_usage_events"] == 1
+
+    next_lease = arbiter.try_acquire(kind="ollama", key_id=rec.id, job_id="j2")
+    assert arbiter.current_lease is next_lease
+    next_lease.release(status="succeeded", bill=False)
+
+
+def test_lease_release_usage_failure_wakes_next_waiter(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec, _ = make_key(db, gpu_seconds_limit=100)
+    arbiter = GpuArbiter(db)
+    original_add = db.add_key_gpu_usage
+    calls = 0
+
+    def flaky_add(key_id: str, gpu_seconds: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("inject add_key_gpu_usage failure")
+        original_add(key_id, gpu_seconds)
+
+    monkeypatch.setattr(db, "add_key_gpu_usage", flaky_add)
+
+    async def _run() -> None:
+        lease1 = await arbiter.acquire(kind="ollama", key_id=rec.id, job_id="j1")
+
+        async def _acquire() -> str | None:
+            lease = await arbiter.acquire(kind="ollama", key_id=rec.id, job_id="j2", wait_timeout=2.0)
+            job_id = lease.job_id
+            lease.release(status="succeeded", bill=False)
+            return job_id
+
+        waiter = asyncio.create_task(_acquire())
+        await asyncio.sleep(0)
+
+        with pytest.raises(RuntimeError, match="inject add_key_gpu_usage failure"):
+            lease1.release(status="failed", bill=True, elapsed_override=1.0)
+
+        assert await waiter == "j2"
+        assert arbiter.current_lease is None
+        assert arbiter.snapshot_status()["busy"] is False
+
+    asyncio.run(_run())
+
+
+def test_lease_release_event_failure_retries_event_without_double_billing(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec, _ = make_key(db, gpu_seconds_limit=100)
+    arbiter = GpuArbiter(db)
+    lease = arbiter.try_acquire(kind="ollama", key_id=rec.id, job_id="j1")
+    original_record = db.record_usage_event
+    calls = 0
+
+    def flaky_record(**kwargs) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("inject record_usage_event failure")
+        original_record(**kwargs)
+
+    monkeypatch.setattr(db, "record_usage_event", flaky_record)
+
+    with pytest.raises(RuntimeError, match="inject record_usage_event failure"):
+        lease.release(status="succeeded", bill=True, elapsed_override=2.2)
+
+    assert arbiter.current_lease is None
+    assert arbiter.snapshot_status()["busy"] is False
+    assert lease.billed_seconds == 3
+    fresh = db.get_key_by_id(rec.id)
+    assert fresh is not None
+    assert fresh.gpu_seconds_used == 3
+    assert db.get_usage_summary()["total_usage_events"] == 0
+
+    assert lease.release(status="failed", bill=True, elapsed_override=99.0) == 0
+
+    assert lease.billed_seconds == 3
+    fresh = db.get_key_by_id(rec.id)
+    assert fresh is not None
+    assert fresh.gpu_seconds_used == 3
+    summary = db.get_usage_summary()
+    assert summary["total_gpu_seconds"] == 3
+    assert summary["total_usage_events"] == 1
+
+    assert lease.release(status="succeeded", bill=True, elapsed_override=99.0) == 0
+    summary = db.get_usage_summary()
+    assert summary["total_gpu_seconds"] == 3
+    assert summary["total_usage_events"] == 1
+
+
 def test_arbiter_handoff_cancel_during_reservation_wakes_next(db: Database) -> None:
     rec, _ = make_key(db, gpu_seconds_limit=100)
     arbiter = GpuArbiter(db)
