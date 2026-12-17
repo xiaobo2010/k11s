@@ -1,8 +1,77 @@
-# k11s — GPU 统一服务 API 网关
+<h1 align="center">k11s — GPU 统一服务 API 网关</h1>
+
+<p align="center">
+  <b>把单机单卡的 GPU 工作负载统一收拢到一个 HTTPS + Bearer Key 入口</b><br/>
+  Blender 渲染 · ComfyUI 工作流 · Ollama / llama.cpp · 受管容器 · 白名单训练
+</p>
+
+<p align="center">
+  <a href="https://github.com/xiaobo2010/k11s/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/xiaobo2010/k11s/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <img alt="Python" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white">
+</p>
 
 面向单机单卡（如 RTX 4090 24GB）环境的 FastAPI 网关，把 GPU 工作负载统一收拢到同一个 HTTPS + Bearer Key 入口：Blender 无头渲染（Docker 隔离 + 可选 ffmpeg NVENC 转码）、ComfyUI 工作流任务、Ollama / llama.cpp 推理、受管容器与白名单训练作业。单进程内通过全局 FIFO 租约仲裁，保证同一时间只有一个独占任务占用 GPU，并按实际持有租约的墙钟时间计费。
 
+<p align="center">
+  <img src="docs/assets/console.png" alt="k11s 控制台预览" width="920">
+  <br/>
+  <sub>控制台预览（示意数据）：概览、配额、GPU 仲裁、主机负载与后端状态</sub>
+</p>
+
+## 核心能力
+
+| 能力 | 说明 |
+|---|---|
+| Blender 无头渲染 | Docker 隔离（`--network none` + `--gpus all`）执行 `.blend` 渲染，AgX 色彩管理，支持 `PNG` / `JPEG` / `OPEN_EXR` 帧序列与可选的 ffmpeg NVENC 编码 |
+| ComfyUI 工作流 | 上传工作流与输入文件，提交、轮询、超时中断与产物回收；按需拉起并在结束后释放显存 |
+| Ollama / llama.cpp | 白名单下的原生与 OpenAI 兼容推理代理、流式透传、推理结束自动卸载；支持实验性推理参数注入 |
+| 受管容器 | 镜像白名单、CPU/内存/GPU 配额账本、幂等控制、端口发布与受鉴权代理、日志、空闲休眠与自动销毁 |
+| 白名单训练 | `assoc_train` / `assoc_retriever` / `assoc_probe` 作业，资产哈希校验、断点恢复、隔离执行与产物下载 |
+| 配额与公平调度 | 单 worker 全局 FIFO GPU 租约、按墙钟时间计费、周期自动重置、排队上限与取消/超时语义 |
+| 控制台与 SSO | 自包含深色 SPA（无外部 CDN），Authentik `forward_auth` 登录、Key 绑定门禁与管理员后台 |
+| 安全与归档 | Bearer Key 哈希存储、路径防穿越、防符号链接、CSP / HSTS、上传自动解包与产物 zip 打包 |
+
+## 目录
+
+- [核心能力](#核心能力)
+- [架构与调度机制](#架构与调度机制)
+- [快速开始](#快速开始)
+- [相关文档](#相关文档)
+- [API 与调用示例](#api-与调用示例)
+- [统一错误格式与常见状态码](#统一错误格式与常见状态码)
+- [配额、超时与取消语义](#配额超时与取消语义)
+- [配置说明](#配置说明)
+- [服务器部署步骤](#服务器部署步骤)
+- [管理面板与安全防护](#管理面板与安全防护)
+- [SSO 接入、Key 绑定制度与迁移说明](#sso-接入key-绑定制度与迁移说明)
+- [目录结构](#目录结构)
+- [已知限制](#已知限制)
+- [许可证](#许可证)
+
 ## 架构与调度机制
+
+```mermaid
+flowchart LR
+  Client["脚本 / APP<br/>Bearer gpuk_..."] --> Edge
+  Browser["浏览器<br/>SSO 控制台"] --> Edge
+  Edge["Caddy / Authentik / frpc<br/>HTTPS · forward_auth · 隧道"] --> API
+
+  subgraph GW["k11s 网关进程（--workers 1）"]
+    API["FastAPI"] --> Auth["Bearer / SSO 鉴权"]
+    Auth --> Arbiter["GPU FIFO 仲裁与配额"]
+    Arbiter --> Jobs["JobManager / ContainerManager"]
+    Jobs --> DB[(SQLite WAL)]
+    Jobs --> Transfer["上传解包 / 产物打包"]
+  end
+
+  Jobs --> Blender["Blender 渲染<br/>Docker + ffmpeg NVENC"]
+  Jobs --> ComfyUI["ComfyUI"]
+  Jobs --> Ollama["Ollama / llama.cpp"]
+  Jobs --> Containers["受管 Docker 容器"]
+  Jobs --> Training["白名单训练容器"]
+```
 
 - 运行模式：Uvicorn 单 worker（`--workers 1`），进程内维护 `GpuArbiter` FIFO 队列和 `JobManager` 后台调度协程。
 - 状态持久化：使用 Python 标准库 `sqlite3`（WAL 模式），记录 API Key、任务状态（`queued` / `running` / `succeeded` / `failed` / `canceled` / `timed_out`）以及每次租约的 `usage_events`。
@@ -10,239 +79,60 @@
 - 后端按需启停：ComfyUI 和 Ollama 在租约内按需通过 `sudo -n /usr/bin/systemctl start` 拉起；Ollama 只读 GET 在服务未运行且 `OLLAMA_AUTO_START=true` 时也会按需拉起（不取 GPU 租约、不计费）；ComfyUI 任务结束后调用 `/free` 释放显存并按配置停止 `comfyui.service`；Ollama 每次推理请求结束后发送 `{"model": ..., "keep_alive": 0}` 卸载模型。
 - Blender 隔离：通过 `docker run --rm --network none --gpus all` 启动容器执行渲染，强制 `--factory-startup --disable-autoexec` 和 AgX 色彩管理。
 
-## 目录结构
-
-```text
-k11s/
-├── app/
-│   ├── main.py              # FastAPI 入口、lifespan、安全响应头
-│   ├── config.py            # 环境变量与 .env 读取
-│   ├── db.py                # SQLite WAL 存储层
-│   ├── security.py          # Key 哈希校验、路径防穿越与防 symlink 清理
-│   ├── auth.py              # Bearer 鉴权与 scope 依赖注入
-│   ├── sso.py               # Authentik forward_auth 身份解析、代理密钥校验与用户 upsert
-│   ├── host.py              # 宿主机 CPU、内存、负载与运行时长指标采集（/proc）
-│   ├── gpu.py               # 全局 GPU FIFO 租约仲裁、配额与有效超时计算
-│   ├── jobs.py              # 任务队列、状态流转、过期清理
-│   ├── containers.py        # 容器运行时抽象、安全封装、容量账本与周期对账
-│   ├── training.py          # 训练资产登记、recipe/resume 校验与产物检查
-│   ├── transfer.py          # 上传解包、产物打包与临时文件清理
-│   ├── models.py            # 请求与响应 Schema、参数白名单校验
-│   ├── errors.py            # 统一 JSON 错误体与异常映射
-│   ├── cli.py               # 密钥与数据库初始化 CLI
-│   ├── backends/
-│   │   ├── systemd.py       # systemctl 启停封装、nvidia-smi 只读探测
-│   │   ├── blender.py       # Docker 渲染与 ffmpeg NVENC 编码
-│   │   ├── comfyui.py       # ComfyUI 上传、提交、轮询、中断与产物回收
-│   │   ├── ollama.py        # Ollama 白名单代理、流式透传与模型卸载
-│   │   ├── training.py      # 训练容器隔离执行与 checkpoint 登记
-│   │   └── artifacts.py     # 产物目录扫描
-│   ├── routers/
-│   │   ├── public.py        # /, /healthz, /admin, /v1/me, /v1/capabilities
-│   │   ├── sso.py           # /v1/sso/* 用户自助与 SSO 管理员接口
-│   │   ├── admin.py         # /v1/admin/* 管理接口
-│   │   ├── jobs.py          # /v1/jobs/* 统一任务查询与产物下载
-│   │   ├── containers.py    # /v1/containers* 容器托管 Bearer 接口
-│   │   ├── training.py      # /v1/training/* 与 /v1/admin/training/* 训练接口
-│   │   ├── blender.py       # POST /v1/blender/jobs
-│   │   ├── comfyui.py       # POST /v1/comfyui/jobs
-│   │   └── ollama.py        # /v1/ollama/* 白名单代理
-│   └── static/
-│       ├── index.html       # 自包含 SSO 管理与自助 SPA（无外部 CDN）
-│       ├── app.css          # 运维控制台主题与响应式样式
-│       └── app.js           # 前端交互逻辑
-├── scripts/
-│   └── render_setup.py      # Blender 无头渲染参数注入脚本
-├── deploy/
-│   ├── gpu-gateway.service  # systemd 服务单元模板
-│   └── sudoers.gpugw        # gpugw 专用 sudoers 规则模板
-├── docs/
-│   ├── CONTAINER_HOST_API.md      # 容器托管 Host API 设计与接口说明
-│   ├── CONTAINER_HOST_ROADMAP.md  # 容器托管 API 演进规划
-│   └── TRAINING_API.md            # 训练任务 API 说明
-├── .github/workflows/ci.yml       # GitHub Actions 离线测试
-├── tests/                   # 离线 pytest 测试集
-├── requirements.txt
-├── requirements-dev.txt
-├── LICENSE
-└── .env.example
-```
-
-## 配额、超时与取消语义
-
-1. 租约与计费范围：
-   - 必须持有 GPU 租约的操作：Blender 任务、ComfyUI 任务、Ollama 推理 POST 请求。
-   - 不取租约也不扣配额的操作：Ollama 只读 GET（`/v1/models`、`/api/tags`、`/api/ps`、`/api/version`）、任务查询、产物下载、管理接口。若 Ollama 尚未运行且 `OLLAMA_AUTO_START=true`，只读 GET 会先拉起 `ollama.service` 并轮询 `/api/version` 就绪后转发（仍不取租约、不计费）；未开启自动启动或启动失败返回 `503`（`backend_unavailable`），等待就绪超时返回 `504`（`backend_timeout`）。
-   - 租约交接与计费：GPU 仲裁采用显式预留交接机制，租约释放时将名额直接预留给队列头部等待者，交接期间新请求必须排队，防止双持有；排队及交接唤醒等待时间不计入配额，从真正持有租约到释放租约的实际墙钟时间按秒向上取整（至少 1 秒）计入 `gpu_seconds_used` 并写入 `usage_events`。
-2. 有效超时计算：
-   - 每次调用的有效超时为 `min(请求指定的 timeout_seconds, key.max_call_seconds, 剩余配额秒数)`。
-   - 剩余配额 `<= 0` 时直接返回 `402`（`quota_exceeded`）。
-   - 任务出队拿到租约后若发现剩余配额不足 1 秒，立即标记 `timed_out` 并释放租约。
-   - 执行过程中触及有效超时：Blender 强制 `docker rm -f` 并终止 `ffmpeg`，ComfyUI 调用 `/interrupt`，Ollama 关闭上游流或返回 `504`；已消耗的墙钟秒数照常结算。
-3. Ollama 排队超时：
-   - 同步推理请求等待 GPU 租约超过 `key.max_queue_wait_seconds` 时，返回 `503`（`error.code: gpu_busy`）并附带 `Retry-After: 5`。
-4. 取消与吊销：
-   - 取消 `queued` 任务直接变为 `canceled`；取消 `running` 任务会通知后端终止容器/编码或发送 `/interrupt`。
-   - 吊销 API Key 后，后续请求立即返回 `401`（`key_revoked`），该 Key 名下所有处于 `queued` 状态的任务自动取消；正在 `running` 的任务会继续执行直到完成或超时，并正常记录用量。
-5. 周期性配额自动重置：
-   - 每个 API Key 的 `gpu_seconds_limit` 为单周期累计配额上限，网关默认每 7 天（`QUOTA_RESET_INTERVAL_DAYS=7`）自动将所有 Key 的 `gpu_seconds_used` 清零，`gpu_seconds_limit` 保持不变。
-   - 重置锚点 `last_quota_reset_at`（UTC ISO）持久化在 SQLite `meta` 表中。首次新建数据库初始化时写入当前时间且不立刻清零；网关重启后按持久化锚点判断是否已到 `last_quota_reset_at + interval_days`，若已到期（即使跨越多个周期）在启动后执行一次重置并将锚点推进到当前执行时间，避免重启漏重置或重复重置。
-   - 当 `QUOTA_RESET_INTERVAL_DAYS <= 0` 时禁用自动重置，不更新锚点、不执行清零，所有 Key 与状态接口返回的 `next_quota_reset_at` 均为 `null`；若之后重新启用且库中尚无锚点，首次运行时补写当前时间为锚点而不清零。
-   - 到期检查时若 GPU 租约正被占用或排队中（`arbiter.is_busy`），本次自动重置会延后到下一次空闲检查时执行（期间 `pending=true`），避免跨重置点执行的任务把整段耗时错误计入新周期；若在非占用窗口极短时间内存在即将释放的计费租约，释放时的 `add_key_gpu_usage` 计入新周期。
-   - 手动调用 `POST /v1/admin/keys/{id}/reset-usage` 仅清零指定 Key 的 `gpu_seconds_used`，不影响全局 `last_quota_reset_at`；自动重置也不会删除历史 `usage_events` 明细。
-
-## 配置说明
-
-网关按以下顺序读取配置，真实环境变量优先于项目根目录下的 `.env` 文件：
-
-| 变量名 | 默认值 | 说明 |
-|---|---|---|
-| `GPU_GATEWAY_DATA_DIR` | `<项目目录>/data` | SQLite 数据库与任务工作目录根路径（`.env.example` 示例为 `/opt/gpu-gateway/data`） |
-| `GPU_GATEWAY_BIND` | `127.0.0.1` | 监听地址 |
-| `GPU_GATEWAY_PORT` | `8787` | 监听端口 |
-| `GPU_GATEWAY_PUBLIC_BASE_URL` | `http://127.0.0.1:8787` | 对外入口地址（用于 `/` 返回信息；`.env.example` 示例为 `https://gpu.example.com`） |
-| `COMFYUI_URL` | `http://127.0.0.1:8188` | ComfyUI 本地地址 |
-| `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama/llama.cpp 兼容后端地址 |
-| `COMFYUI_AUTO_START` | `true` | 任务需要时自动拉起 `comfyui.service` |
-| `COMFYUI_STOP_AFTER_JOB` | `true` | ComfyUI 任务结束后停止服务释放显存 |
-| `OLLAMA_AUTO_START` | `true` | 请求时按需自动拉起 `OLLAMA_SERVICE_NAME`（含推理与只读接口） |
-| `OLLAMA_SERVICE_NAME` | `ollama.service` | 自动拉起与探测的后端 systemd 服务名；如改为自定义名称，需同步在 `deploy/sudoers.gpugw` 中授权对应服务名 |
-| `OLLAMA_UNLOAD_AFTER_REQUEST` | `true` | 推理结束后发送 `keep_alive: 0` 卸载模型 |
-| `OLLAMA_EXTRA_READONLY_PATHS` | 空 | 额外只读 GET 白名单路径（逗号分隔，如 `/props,/health`） |
-| `OLLAMA_PARAM_INJECTION_ENABLED` | `true` | 是否接受 `inference_params` 对象或 `X-Inference-Params` 请求头注入/覆盖推理参数 |
-| `OLLAMA_MAX_INFERENCE_PARAMS` | `64` | 单次注入推理参数最大键数（1..256） |
-| `OLLAMA_DEFAULT_OPTIONS` | 空 | 网关级默认推理参数 JSON 对象（请求参数优先于默认值） |
-| `BLENDER_CONTAINER_IMAGE` | `ghcr.io/linuxserver/blender:latest` | Blender 容器镜像 |
-| `BLENDER_CONTAINER_USER` | 空 | 容器运行用户 `uid:gid`；留空则使用网关进程当前 `uid:gid` |
-| `BLENDER_RENDER_SETUP` | `scripts/render_setup.py` | 注入到容器的渲染配置脚本路径 |
-| `JOB_RETENTION_DAYS` | `7` | 已结束任务的目录与数据库记录保留天数 |
-| `ARTIFACT_RETENTION_HOURS` | `24` | 渲染/工作流产物本地保留小时数（`<=0` 关闭产物自动清理）；到期删除 `work/output` 并清空任务的 `artifacts`，写入 `artifacts_cleaned_at` |
-| `ARTIFACT_CLEANUP_INTERVAL_SECONDS` | `300` | 后台检查并清理过期产物的周期（秒，最小 30） |
-| `DEFAULT_MAX_UPLOAD_BYTES` | `536870912` | 新建 Key 的默认单次上传上限（512 MiB） |
-| `MAX_OUTPUT_BYTES` | `17179869184` | 单个 Blender/ComfyUI 任务输出产物总大小上限（16 GiB），超限任务标记为 `output_too_large` |
-| `DEFAULT_MAX_QUEUE_WAIT_SECONDS` | `300` | 新建 Key 的默认排队等待上限 |
-| `DEFAULT_MAX_CALL_SECONDS` | `1800` | 新建 Key 的默认单次执行上限 |
-| `SERVICE_START_TIMEOUT_SECONDS` | `120` | 等待 ComfyUI / Ollama 拉起就绪的超时秒数 |
-| `OLLAMA_MAX_BODY_BYTES` | `10485760` | Ollama 请求 JSON 体上限（10 MiB） |
-| `USE_SUDO_SYSTEMCTL` | `true` | 是否通过 `sudo -n /usr/bin/systemctl` 启停服务 |
-| `QUOTA_RESET_INTERVAL_DAYS` | `7` | 每隔 N 天自动清零所有 Key 的 `gpu_seconds_used`（`<=0` 表示禁用） |
-| `QUOTA_RESET_CHECK_INTERVAL_SECONDS` | `60` | 后台检查配额重置到期的周期（秒，必须 `>0`，非法值回退 60） |
-| `SSO_ENABLED` | `true` | 是否启用 `/v1/sso/*` 接口；设为 `false` 时统一返回 `403`（`sso_disabled`） |
-| `SSO_PROXY_SECRET` | 空 | 反代注入的共享密钥；非空时使用 `hmac.compare_digest` 校验，不匹配或缺失返回 `403`（`sso_secret_invalid`）；留空且未显式开启 `SSO_ALLOW_UNVERIFIED_HEADERS` 时 `/v1/sso/*` 返回 `503`（`sso_misconfigured`） |
-| `SSO_PROXY_SECRET_HEADER` | `X-Gateway-SSO-Secret` | 承载 `SSO_PROXY_SECRET` 的请求头名称（大小写不敏感） |
-| `SSO_ALLOW_UNVERIFIED_HEADERS` | `false` | 仅本地测试用开关；设为 `true` 且 `SSO_PROXY_SECRET` 为空时才信任 `X-Authentik-*` 身份头，生产环境禁止开启 |
-| `SSO_ADMIN_GROUPS` | `admins` | 逗号分隔的管理员组名列表，与用户所属组存在交集即判定为管理员 |
-| `SSO_SELF_SERVICE_DEFAULT_GPU_SECONDS` | `3600` | 普通用户自建 Key 的默认周期 GPU 配额（秒） |
-| `SSO_SELF_SERVICE_DEFAULT_MAX_CALL_SECONDS` | `1800` | 普通用户自建 Key 的默认单次调用超时上限（秒） |
-| `CONTAINER_ENABLED` | `false` | 是否启用容器托管（`false` 时 `/v1/containers*`、`/v1/admin/containers*`、`/v1/admin/audit` 返回 `503` `containers_disabled`） |
-| `CONTAINER_IMAGE_ALLOWLIST` | 空 | 允许使用的容器镜像白名单（逗号分隔，支持精确和末尾 `*` 前缀；留空拒绝全部镜像） |
-| `CONTAINER_PULL_POLICY` | `never` | 镜像拉取策略：`never` / `if-not-present` / `always` |
-| `CONTAINER_NETWORK_MODE` | `none` | 容器网络模式：`none` / `bridge` |
-| `CONTAINER_MAX_RUNNING_PER_KEY` | `5` | 单个 Key 同时运行/占用资源的容器上限 |
-| `CONTAINER_DEFAULT_MAX_TOTAL_PER_KEY` | `20` | 单 Key 未单独配置时允许的非销毁容器总数上限 |
-| `CONTAINER_DEFAULT_CPU_CORES_PER_KEY` | `8.0` | 单 Key 未单独配置时运行中容器 CPU 核数总配额 |
-| `CONTAINER_DEFAULT_MEMORY_MIB_PER_KEY` | `8192` | 单 Key 未单独配置时运行中容器内存总配额（MiB） |
-| `CONTAINER_TEST_IDLE_SLEEP_SECONDS` | `600` | `profile=test` 默认空闲休眠秒数（0 禁用） |
-| `CONTAINER_TEST_DESTROY_AFTER_SECONDS` | `3600` | `profile=test` 停止后自动销毁秒数（0 禁用） |
-| `CONTAINER_PRODUCTION_IDLE_SLEEP_SECONDS` | `0` | `profile=production` 默认空闲休眠秒数（0 禁用） |
-| `CONTAINER_PRODUCTION_DESTROY_AFTER_SECONDS` | `0` | `profile=production` 默认停止后自动销毁秒数（0 禁用） |
-| `CONTAINER_HOST_CPU_RESERVE_CORES` | `2.0` | 宿主机保留 CPU 核数 |
-| `CONTAINER_HOST_MEMORY_RESERVE_MIB` | `4096` | 宿主机保留内存（MiB） |
-| `CONTAINER_DEFAULT_MAX_RUNTIME_SECONDS` | `3600` | 容器默认最大运行秒数 |
-| `CONTAINER_MAX_RUNTIME_SECONDS` | `86400` | 容器允许申请的最大运行秒数上限 |
-| `CONTAINER_RECONCILE_INTERVAL_SECONDS` | `15.0` | 容器对账与超时检查间隔（秒） |
-| `CONTAINER_RUN_USER` | 空 | 非空时传入 `docker run --user`（`uid:gid` 或用户名） |
-| `CONTAINER_DOCKER_BIN` | `docker` | Docker CLI 二进制路径 |
-| `CONTAINER_IDEMPOTENCY_TTL_SECONDS` | `86400` | `Idempotency-Key` 幂等记录 TTL（秒，`<=0` 禁用清理但保留幂等校验） |
-| `CONTAINER_VOLUME_QUOTA_MIB` | `10240` | 单容器受管卷容量上限（MiB，`<=0` 不限） |
-| `CONTAINER_VOLUME_RETENTION_DAYS` | `7` | 已销毁容器保留卷自动清理天数（`<=0` 不清理） |
-| `TRANSFER_ARCHIVE_ENABLED` | `true` | 是否启用上传自动解包与产物打包下载；设为 `false` 时恢复原始单文件传输行为 |
-| `TRANSFER_COMPRESS_LEVEL` | `1` | 产物 zip 打包的 deflate 压缩等级（`1..9`，1 最省 CPU；已压缩格式直接存储） |
-| `TRANSFER_COMPRESS_MAX_CONCURRENCY` | `1` | 同时进行的解包/打包任务上限（`1..8`），用于限制少量 CPU 占用 |
-| `TRANSFER_ARCHIVE_MAX_FILES` | `1000` | 单个上传归档允许包含的最大文件数 |
-| `TRAINING_ENABLED` | `false` | 是否启用训练任务 API（`false` 时返回 `503 training_disabled`） |
-| `TRAINING_RUNTIME_PROFILE` | `cuda-assoc-v1` | 训练 runtime profile 标识，恢复 checkpoint 时要求一致 |
-| `TRAINING_DEVICE` | `cuda` | 训练脚本 device（`cuda` / `cpu`） |
-| `TRAINING_IMAGE` | 空 | 预装 CUDA PyTorch 与训练依赖的白名单训练镜像 |
-| `TRAINING_DOCKER_BIN` | `docker` | Docker CLI 路径 |
-| `TRAINING_GPUS` | `all` | 传给 `docker run --gpus` 的值 |
-| `TRAINING_DIR` | `<data_dir>/training` | 训练数据根目录 |
-| `TRAINING_PROJECT_DIR` | `<TRAINING_DIR>/project` | 只读挂载的训练项目目录（含 `scripts/`、`src/`） |
-| `TRAINING_MODELS_DIR` | `<TRAINING_DIR>/models` | 基模目录（每个子目录一个模型名） |
-| `TRAINING_DATASETS_DIR` | `<TRAINING_DIR>/datasets` | 数据集目录（每个子目录含 manifest 与 jsonl） |
-| `TRAINING_RUN_USER` | 空 | 训练容器 `--user`（留空使用当前网关进程 uid:gid） |
-| `TRAINING_CPU_CORES` | `8.0` | 训练容器 CPU 限额 |
-| `TRAINING_MEMORY_MIB` | `32768` | 训练容器内存限额（MiB） |
-| `TRAINING_PIDS_LIMIT` | `256` | 训练容器进程数限额 |
-| `TRAINING_SHM_SIZE_MIB` | `8192` | 训练容器 `/dev/shm` 大小（MiB） |
-| `TRAINING_MAX_RUNTIME_SECONDS` | `3600` | 单训练作业最大运行秒数上限 |
-| `TRAINING_MAX_CHECKPOINT_BYTES` | `4294967296` | 可登记 checkpoint 单文件大小上限 |
-| `TRAINING_MAX_OUTPUT_BYTES` | `17179869184` | 训练输出目录大小上限，超限终止 |
-
-## 服务器部署步骤
-
-以下操作假设代码已同步到目标服务器的 `/opt/gpu-gateway` 目录。
-
-1. 创建运行用户并配置权限：
+## 快速开始
 
 ```bash
-sudo useradd --system --home-dir /opt/gpu-gateway --shell /usr/sbin/nologin gpugw
-sudo usermod -aG docker gpugw
-sudo chown -R gpugw:gpugw /opt/gpu-gateway
-```
+git clone https://github.com/xiaobo2010/k11s.git
+cd k11s
 
-2. 创建虚拟环境并安装依赖：
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
 
-```bash
-sudo -u gpugw python3 -m venv /opt/gpu-gateway/.venv
-sudo -u gpugw /opt/gpu-gateway/.venv/bin/pip install -r /opt/gpu-gateway/requirements.txt
-```
-
-3. 准备配置文件与数据目录：
-
-```bash
-sudo -u gpugw cp /opt/gpu-gateway/.env.example /opt/gpu-gateway/.env
-sudo -u gpugw mkdir -p /opt/gpu-gateway/data/jobs
-sudo -u gpugw /opt/gpu-gateway/.venv/bin/python -m app.cli init-db
-```
-
-4. 生成管理员 Key 与业务 Key（使用 `--output-file` 时明文直接以 `0600` 权限落盘，不在终端输出）：
-
-```bash
-sudo -u gpugw /opt/gpu-gateway/.venv/bin/python -m app.cli create-key \
-  --name bootstrap-admin \
-  --admin \
-  --output-file /opt/gpu-gateway/data/admin.key
-
-sudo -u gpugw /opt/gpu-gateway/.venv/bin/python -m app.cli create-key \
-  --name client-demo \
+python -m app.cli init-db
+python -m app.cli create-key \
+  --name dev-client \
   --scopes blender,comfyui,ollama \
   --gpu-seconds-limit 3600 \
   --max-call-seconds 600
+
+uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 ```
 
-5. 安装 sudoers 规则并校验语法：
+启动后：
 
-```bash
-sudo cp /opt/gpu-gateway/deploy/sudoers.gpugw /etc/sudoers.d/gpugw
-sudo chmod 0440 /etc/sudoers.d/gpugw
-sudo visudo -cf /etc/sudoers.d/gpugw
-```
+- `GET /healthz` 返回 `{"status":"ok"}`；
+- `GET /docs` 提供 Swagger UI，`GET /openapi.json` 提供 OpenAPI Schema；
+- 浏览器访问 `/admin`（`Accept: text/html` 访问 `/`）打开控制台；生产控制台需按[部署步骤](#服务器部署步骤)与 [SSO 接入](#sso-接入key-绑定制度与迁移说明)配置反代身份头；
+- 运行离线测试：`pip install -r requirements-dev.txt && python -m pytest -q`。
 
-6. 安装并启动 systemd 服务：
+生产环境请使用 systemd 模板 [deploy/gpu-gateway.service](deploy/gpu-gateway.service) 与 sudoers 模板 [deploy/sudoers.gpugw](deploy/sudoers.gpugw)，完整步骤见[服务器部署步骤](#服务器部署步骤)。
 
-```bash
-sudo cp /opt/gpu-gateway/deploy/gpu-gateway.service /etc/systemd/system/gpu-gateway.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now gpu-gateway.service
-curl -fsS http://127.0.0.1:8787/healthz
-```
+## 相关文档
 
-7. 反向代理与隧道注意事项：
-   - 网关只绑定 `127.0.0.1:8787`，HTTPS 证书与公网终止由上层反代处理。
-   - 若通过反代或隧道上传大型 `.blend` 文件，需调大反代的请求体大小上限（如 Caddy `request_body` 或 Nginx `client_max_body_size`）及长连接读取超时，避免渲染或流式推理被中间层提前断开。
+| 文档 | 内容 |
+|---|---|
+| [docs/TRAINING_API.md](docs/TRAINING_API.md) | 训练任务 API：能力查询、作业提交、恢复训练、metrics / logs / checkpoint 下载 |
+| [docs/CONTAINER_HOST_API.md](docs/CONTAINER_HOST_API.md) | 容器托管 Host API 设计与接口说明：配额、生命周期、幂等、端口代理与审计 |
+| [docs/CONTAINER_HOST_ROADMAP.md](docs/CONTAINER_HOST_ROADMAP.md) | 容器托管 API 演进规划 |
+| 运行时 `/docs`、`/openapi.json` | 由 FastAPI 自动生成的交互式接口文档与 OpenAPI Schema |
 
 ## API 与调用示例
+
+### API 路由总览
+
+| 类别 | 路径 | 鉴权 |
+|---|---|---|
+| 服务发现 | `GET /`、`GET /healthz`、`GET /admin`、`GET /docs`、`GET /openapi.json` | 公开（`/` 按 `Accept` 返回 SPA 或 JSON） |
+| 自身信息 | `GET /v1/me`、`GET /v1/capabilities` | Bearer |
+| Blender | `POST /v1/blender/jobs` | Bearer + `blender` scope |
+| ComfyUI | `POST /v1/comfyui/jobs` | Bearer + `comfyui` scope |
+| 统一任务 | `/v1/jobs`、`/v1/jobs/{id}`、`/v1/jobs/{id}/cancel`、`/v1/jobs/{id}/artifacts/{name}`、`/v1/jobs/{id}/artifacts.zip` | Bearer |
+| Ollama 代理 | `/v1/ollama/*`（只读 GET 白名单 + 推理 POST 白名单） | Bearer + `ollama` scope |
+| 受管容器 | `/v1/containers`、`/v1/containers/quota`、`/v1/containers/batch`、`/v1/containers/{id}/*` | Bearer + `containers` scope |
+| 训练作业 | `/v1/training/jobs`、`/v1/training/capabilities`、`/v1/training/jobs/{id}/*` | Bearer + `training` scope |
+| 管理接口 | `/v1/admin/*`（Key、任务、状态、容器镜像、审计、训练资产） | Bearer + `admin` scope |
+| SSO 控制台 | `/v1/sso/*`（用户自助、绑定门禁、管理员接口） | Authentik 身份头 + 代理密钥 |
 
 ### 查询自身配额与能力
 
@@ -346,11 +236,190 @@ OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1
 | `503` | `gpu_busy` / `backend_unavailable` / `archive_disabled` | 排队等待租约超时（带 `Retry-After`）、未开启自动启动、后端启动失败或关闭压缩功能后请求产物打包下载 |
 | `504` | `backend_timeout` | 等待服务就绪或同步推理上游响应超时 |
 
+## 配额、超时与取消语义
+
+1. 租约与计费范围：
+   - 必须持有 GPU 租约的操作：Blender 任务、ComfyUI 任务、Ollama 推理 POST 请求。
+   - 不取租约也不扣配额的操作：Ollama 只读 GET（`/v1/models`、`/api/tags`、`/api/ps`、`/api/version`）、任务查询、产物下载、管理接口。若 Ollama 尚未运行且 `OLLAMA_AUTO_START=true`，只读 GET 会先拉起 `ollama.service` 并轮询 `/api/version` 就绪后转发（仍不取租约、不计费）；未开启自动启动或启动失败返回 `503`（`backend_unavailable`），等待就绪超时返回 `504`（`backend_timeout`）。
+   - 租约交接与计费：GPU 仲裁采用显式预留交接机制，租约释放时将名额直接预留给队列头部等待者，交接期间新请求必须排队，防止双持有；排队及交接唤醒等待时间不计入配额，从真正持有租约到释放租约的实际墙钟时间按秒向上取整（至少 1 秒）计入 `gpu_seconds_used` 并写入 `usage_events`。
+2. 有效超时计算：
+   - 每次调用的有效超时为 `min(请求指定的 timeout_seconds, key.max_call_seconds, 剩余配额秒数)`。
+   - 剩余配额 `<= 0` 时直接返回 `402`（`quota_exceeded`）。
+   - 任务出队拿到租约后若发现剩余配额不足 1 秒，立即标记 `timed_out` 并释放租约。
+   - 执行过程中触及有效超时：Blender 强制 `docker rm -f` 并终止 `ffmpeg`，ComfyUI 调用 `/interrupt`，Ollama 关闭上游流或返回 `504`；已消耗的墙钟秒数照常结算。
+3. Ollama 排队超时：
+   - 同步推理请求等待 GPU 租约超过 `key.max_queue_wait_seconds` 时，返回 `503`（`error.code: gpu_busy`）并附带 `Retry-After: 5`。
+4. 取消与吊销：
+   - 取消 `queued` 任务直接变为 `canceled`；取消 `running` 任务会通知后端终止容器/编码或发送 `/interrupt`。
+   - 吊销 API Key 后，后续请求立即返回 `401`（`key_revoked`），该 Key 名下所有处于 `queued` 状态的任务自动取消；正在 `running` 的任务会继续执行直到完成或超时，并正常记录用量。
+5. 周期性配额自动重置：
+   - 每个 API Key 的 `gpu_seconds_limit` 为单周期累计配额上限，网关默认每 7 天（`QUOTA_RESET_INTERVAL_DAYS=7`）自动将所有 Key 的 `gpu_seconds_used` 清零，`gpu_seconds_limit` 保持不变。
+   - 重置锚点 `last_quota_reset_at`（UTC ISO）持久化在 SQLite `meta` 表中。首次新建数据库初始化时写入当前时间且不立刻清零；网关重启后按持久化锚点判断是否已到 `last_quota_reset_at + interval_days`，若已到期（即使跨越多个周期）在启动后执行一次重置并将锚点推进到当前执行时间，避免重启漏重置或重复重置。
+   - 当 `QUOTA_RESET_INTERVAL_DAYS <= 0` 时禁用自动重置，不更新锚点、不执行清零，所有 Key 与状态接口返回的 `next_quota_reset_at` 均为 `null`；若之后重新启用且库中尚无锚点，首次运行时补写当前时间为锚点而不清零。
+   - 到期检查时若 GPU 租约正被占用或排队中（`arbiter.is_busy`），本次自动重置会延后到下一次空闲检查时执行（期间 `pending=true`），避免跨重置点执行的任务把整段耗时错误计入新周期；若在非占用窗口极短时间内存在即将释放的计费租约，释放时的 `add_key_gpu_usage` 计入新周期。
+   - 手动调用 `POST /v1/admin/keys/{id}/reset-usage` 仅清零指定 Key 的 `gpu_seconds_used`，不影响全局 `last_quota_reset_at`；自动重置也不会删除历史 `usage_events` 明细。
+
+## 配置说明
+
+网关按以下顺序读取配置，真实环境变量优先于项目根目录下的 `.env` 文件：
+
+<details>
+<summary><b>展开完整环境变量列表（81 项）</b></summary>
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `GPU_GATEWAY_DATA_DIR` | `<项目目录>/data` | SQLite 数据库与任务工作目录根路径（`.env.example` 示例为 `/opt/gpu-gateway/data`） |
+| `GPU_GATEWAY_BIND` | `127.0.0.1` | 监听地址 |
+| `GPU_GATEWAY_PORT` | `8787` | 监听端口 |
+| `GPU_GATEWAY_PUBLIC_BASE_URL` | `http://127.0.0.1:8787` | 对外入口地址（用于 `/` 返回信息；`.env.example` 示例为 `https://gpu.example.com`） |
+| `COMFYUI_URL` | `http://127.0.0.1:8188` | ComfyUI 本地地址 |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama/llama.cpp 兼容后端地址 |
+| `COMFYUI_AUTO_START` | `true` | 任务需要时自动拉起 `comfyui.service` |
+| `COMFYUI_STOP_AFTER_JOB` | `true` | ComfyUI 任务结束后停止服务释放显存 |
+| `OLLAMA_AUTO_START` | `true` | 请求时按需自动拉起 `OLLAMA_SERVICE_NAME`（含推理与只读接口） |
+| `OLLAMA_SERVICE_NAME` | `ollama.service` | 自动拉起与探测的后端 systemd 服务名；如改为自定义名称，需同步在 `deploy/sudoers.gpugw` 中授权对应服务名 |
+| `OLLAMA_UNLOAD_AFTER_REQUEST` | `true` | 推理结束后发送 `keep_alive: 0` 卸载模型 |
+| `OLLAMA_EXTRA_READONLY_PATHS` | 空 | 额外只读 GET 白名单路径（逗号分隔，如 `/props,/health`） |
+| `OLLAMA_PARAM_INJECTION_ENABLED` | `true` | 是否接受 `inference_params` 对象或 `X-Inference-Params` 请求头注入/覆盖推理参数 |
+| `OLLAMA_MAX_INFERENCE_PARAMS` | `64` | 单次注入推理参数最大键数（1..256） |
+| `OLLAMA_DEFAULT_OPTIONS` | 空 | 网关级默认推理参数 JSON 对象（请求参数优先于默认值） |
+| `BLENDER_CONTAINER_IMAGE` | `ghcr.io/linuxserver/blender:latest` | Blender 容器镜像 |
+| `BLENDER_CONTAINER_USER` | 空 | 容器运行用户 `uid:gid`；留空则使用网关进程当前 `uid:gid` |
+| `BLENDER_RENDER_SETUP` | `scripts/render_setup.py` | 注入到容器的渲染配置脚本路径 |
+| `JOB_RETENTION_DAYS` | `7` | 已结束任务的目录与数据库记录保留天数 |
+| `ARTIFACT_RETENTION_HOURS` | `24` | 渲染/工作流产物本地保留小时数（`<=0` 关闭产物自动清理）；到期删除 `work/output` 并清空任务的 `artifacts`，写入 `artifacts_cleaned_at` |
+| `ARTIFACT_CLEANUP_INTERVAL_SECONDS` | `300` | 后台检查并清理过期产物的周期（秒，最小 30） |
+| `DEFAULT_MAX_UPLOAD_BYTES` | `536870912` | 新建 Key 的默认单次上传上限（512 MiB） |
+| `MAX_OUTPUT_BYTES` | `17179869184` | 单个 Blender/ComfyUI 任务输出产物总大小上限（16 GiB），超限任务标记为 `output_too_large` |
+| `DEFAULT_MAX_QUEUE_WAIT_SECONDS` | `300` | 新建 Key 的默认排队等待上限 |
+| `DEFAULT_MAX_CALL_SECONDS` | `1800` | 新建 Key 的默认单次执行上限 |
+| `SERVICE_START_TIMEOUT_SECONDS` | `120` | 等待 ComfyUI / Ollama 拉起就绪的超时秒数 |
+| `OLLAMA_MAX_BODY_BYTES` | `10485760` | Ollama 请求 JSON 体上限（10 MiB） |
+| `USE_SUDO_SYSTEMCTL` | `true` | 是否通过 `sudo -n /usr/bin/systemctl` 启停服务 |
+| `QUOTA_RESET_INTERVAL_DAYS` | `7` | 每隔 N 天自动清零所有 Key 的 `gpu_seconds_used`（`<=0` 表示禁用） |
+| `QUOTA_RESET_CHECK_INTERVAL_SECONDS` | `60` | 后台检查配额重置到期的周期（秒，必须 `>0`，非法值回退 60） |
+| `SSO_ENABLED` | `true` | 是否启用 `/v1/sso/*` 接口；设为 `false` 时统一返回 `403`（`sso_disabled`） |
+| `SSO_PROXY_SECRET` | 空 | 反代注入的共享密钥；非空时使用 `hmac.compare_digest` 校验，不匹配或缺失返回 `403`（`sso_secret_invalid`）；留空且未显式开启 `SSO_ALLOW_UNVERIFIED_HEADERS` 时 `/v1/sso/*` 返回 `503`（`sso_misconfigured`） |
+| `SSO_PROXY_SECRET_HEADER` | `X-Gateway-SSO-Secret` | 承载 `SSO_PROXY_SECRET` 的请求头名称（大小写不敏感） |
+| `SSO_ALLOW_UNVERIFIED_HEADERS` | `false` | 仅本地测试用开关；设为 `true` 且 `SSO_PROXY_SECRET` 为空时才信任 `X-Authentik-*` 身份头，生产环境禁止开启 |
+| `SSO_ADMIN_GROUPS` | `admins` | 逗号分隔的管理员组名列表，与用户所属组存在交集即判定为管理员 |
+| `SSO_SELF_SERVICE_DEFAULT_GPU_SECONDS` | `3600` | 普通用户自建 Key 的默认周期 GPU 配额（秒） |
+| `SSO_SELF_SERVICE_DEFAULT_MAX_CALL_SECONDS` | `1800` | 普通用户自建 Key 的默认单次调用超时上限（秒） |
+| `CONTAINER_ENABLED` | `false` | 是否启用容器托管（`false` 时 `/v1/containers*`、`/v1/admin/containers*`、`/v1/admin/audit` 返回 `503` `containers_disabled`） |
+| `CONTAINER_IMAGE_ALLOWLIST` | 空 | 允许使用的容器镜像白名单（逗号分隔，支持精确和末尾 `*` 前缀；留空拒绝全部镜像） |
+| `CONTAINER_PULL_POLICY` | `never` | 镜像拉取策略：`never` / `if-not-present` / `always` |
+| `CONTAINER_NETWORK_MODE` | `none` | 容器网络模式：`none` / `bridge` |
+| `CONTAINER_MAX_RUNNING_PER_KEY` | `5` | 单个 Key 同时运行/占用资源的容器上限 |
+| `CONTAINER_DEFAULT_MAX_TOTAL_PER_KEY` | `20` | 单 Key 未单独配置时允许的非销毁容器总数上限 |
+| `CONTAINER_DEFAULT_CPU_CORES_PER_KEY` | `8.0` | 单 Key 未单独配置时运行中容器 CPU 核数总配额 |
+| `CONTAINER_DEFAULT_MEMORY_MIB_PER_KEY` | `8192` | 单 Key 未单独配置时运行中容器内存总配额（MiB） |
+| `CONTAINER_TEST_IDLE_SLEEP_SECONDS` | `600` | `profile=test` 默认空闲休眠秒数（0 禁用） |
+| `CONTAINER_TEST_DESTROY_AFTER_SECONDS` | `3600` | `profile=test` 停止后自动销毁秒数（0 禁用） |
+| `CONTAINER_PRODUCTION_IDLE_SLEEP_SECONDS` | `0` | `profile=production` 默认空闲休眠秒数（0 禁用） |
+| `CONTAINER_PRODUCTION_DESTROY_AFTER_SECONDS` | `0` | `profile=production` 默认停止后自动销毁秒数（0 禁用） |
+| `CONTAINER_HOST_CPU_RESERVE_CORES` | `2.0` | 宿主机保留 CPU 核数 |
+| `CONTAINER_HOST_MEMORY_RESERVE_MIB` | `4096` | 宿主机保留内存（MiB） |
+| `CONTAINER_DEFAULT_MAX_RUNTIME_SECONDS` | `3600` | 容器默认最大运行秒数 |
+| `CONTAINER_MAX_RUNTIME_SECONDS` | `86400` | 容器允许申请的最大运行秒数上限 |
+| `CONTAINER_RECONCILE_INTERVAL_SECONDS` | `15.0` | 容器对账与超时检查间隔（秒） |
+| `CONTAINER_RUN_USER` | 空 | 非空时传入 `docker run --user`（`uid:gid` 或用户名） |
+| `CONTAINER_DOCKER_BIN` | `docker` | Docker CLI 二进制路径 |
+| `CONTAINER_IDEMPOTENCY_TTL_SECONDS` | `86400` | `Idempotency-Key` 幂等记录 TTL（秒，`<=0` 禁用清理但保留幂等校验） |
+| `CONTAINER_VOLUME_QUOTA_MIB` | `10240` | 单容器受管卷容量上限（MiB，`<=0` 不限） |
+| `CONTAINER_VOLUME_RETENTION_DAYS` | `7` | 已销毁容器保留卷自动清理天数（`<=0` 不清理） |
+| `TRANSFER_ARCHIVE_ENABLED` | `true` | 是否启用上传自动解包与产物打包下载；设为 `false` 时恢复原始单文件传输行为 |
+| `TRANSFER_COMPRESS_LEVEL` | `1` | 产物 zip 打包的 deflate 压缩等级（`1..9`，1 最省 CPU；已压缩格式直接存储） |
+| `TRANSFER_COMPRESS_MAX_CONCURRENCY` | `1` | 同时进行的解包/打包任务上限（`1..8`），用于限制少量 CPU 占用 |
+| `TRANSFER_ARCHIVE_MAX_FILES` | `1000` | 单个上传归档允许包含的最大文件数 |
+| `TRAINING_ENABLED` | `false` | 是否启用训练任务 API（`false` 时返回 `503 training_disabled`） |
+| `TRAINING_RUNTIME_PROFILE` | `cuda-assoc-v1` | 训练 runtime profile 标识，恢复 checkpoint 时要求一致 |
+| `TRAINING_DEVICE` | `cuda` | 训练脚本 device（`cuda` / `cpu`） |
+| `TRAINING_IMAGE` | 空 | 预装 CUDA PyTorch 与训练依赖的白名单训练镜像 |
+| `TRAINING_DOCKER_BIN` | `docker` | Docker CLI 路径 |
+| `TRAINING_GPUS` | `all` | 传给 `docker run --gpus` 的值 |
+| `TRAINING_DIR` | `<data_dir>/training` | 训练数据根目录 |
+| `TRAINING_PROJECT_DIR` | `<TRAINING_DIR>/project` | 只读挂载的训练项目目录（含 `scripts/`、`src/`） |
+| `TRAINING_MODELS_DIR` | `<TRAINING_DIR>/models` | 基模目录（每个子目录一个模型名） |
+| `TRAINING_DATASETS_DIR` | `<TRAINING_DIR>/datasets` | 数据集目录（每个子目录含 manifest 与 jsonl） |
+| `TRAINING_RUN_USER` | 空 | 训练容器 `--user`（留空使用当前网关进程 uid:gid） |
+| `TRAINING_CPU_CORES` | `8.0` | 训练容器 CPU 限额 |
+| `TRAINING_MEMORY_MIB` | `32768` | 训练容器内存限额（MiB） |
+| `TRAINING_PIDS_LIMIT` | `256` | 训练容器进程数限额 |
+| `TRAINING_SHM_SIZE_MIB` | `8192` | 训练容器 `/dev/shm` 大小（MiB） |
+| `TRAINING_MAX_RUNTIME_SECONDS` | `3600` | 单训练作业最大运行秒数上限 |
+| `TRAINING_MAX_CHECKPOINT_BYTES` | `4294967296` | 可登记 checkpoint 单文件大小上限 |
+| `TRAINING_MAX_OUTPUT_BYTES` | `17179869184` | 训练输出目录大小上限，超限终止 |
+
+</details>
+
+## 服务器部署步骤
+
+以下操作假设代码已同步到目标服务器的 `/opt/gpu-gateway` 目录。
+
+1. 创建运行用户并配置权限：
+
+```bash
+sudo useradd --system --home-dir /opt/gpu-gateway --shell /usr/sbin/nologin gpugw
+sudo usermod -aG docker gpugw
+sudo chown -R gpugw:gpugw /opt/gpu-gateway
+```
+
+2. 创建虚拟环境并安装依赖：
+
+```bash
+sudo -u gpugw python3 -m venv /opt/gpu-gateway/.venv
+sudo -u gpugw /opt/gpu-gateway/.venv/bin/pip install -r /opt/gpu-gateway/requirements.txt
+```
+
+3. 准备配置文件与数据目录：
+
+```bash
+sudo -u gpugw cp /opt/gpu-gateway/.env.example /opt/gpu-gateway/.env
+sudo -u gpugw mkdir -p /opt/gpu-gateway/data/jobs
+sudo -u gpugw /opt/gpu-gateway/.venv/bin/python -m app.cli init-db
+```
+
+4. 生成管理员 Key 与业务 Key（使用 `--output-file` 时明文直接以 `0600` 权限落盘，不在终端输出）：
+
+```bash
+sudo -u gpugw /opt/gpu-gateway/.venv/bin/python -m app.cli create-key \
+  --name bootstrap-admin \
+  --admin \
+  --output-file /opt/gpu-gateway/data/admin.key
+
+sudo -u gpugw /opt/gpu-gateway/.venv/bin/python -m app.cli create-key \
+  --name client-demo \
+  --scopes blender,comfyui,ollama \
+  --gpu-seconds-limit 3600 \
+  --max-call-seconds 600
+```
+
+5. 安装 sudoers 规则并校验语法：
+
+```bash
+sudo cp /opt/gpu-gateway/deploy/sudoers.gpugw /etc/sudoers.d/gpugw
+sudo chmod 0440 /etc/sudoers.d/gpugw
+sudo visudo -cf /etc/sudoers.d/gpugw
+```
+
+6. 安装并启动 systemd 服务：
+
+```bash
+sudo cp /opt/gpu-gateway/deploy/gpu-gateway.service /etc/systemd/system/gpu-gateway.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now gpu-gateway.service
+curl -fsS http://127.0.0.1:8787/healthz
+```
+
+7. 反向代理与隧道注意事项：
+   - 网关只绑定 `127.0.0.1:8787`，HTTPS 证书与公网终止由上层反代处理。
+   - 若通过反代或隧道上传大型 `.blend` 文件，需调大反代的请求体大小上限（如 Caddy `request_body` 或 Nginx `client_max_body_size`）及长连接读取超时，避免渲染或流式推理被中间层提前断开。
+
 ## 管理面板与安全防护
 
 - 浏览器访问 `/`（请求头 `Accept` 包含 `text/html`）或 `/admin` 打开原生自包含 SPA（`app/static/index.html`、`app.css`、`app.js`）；直接请求 `/`（如 `curl` / `Accept: application/json`）仍返回服务发现 JSON。
 - 界面无外部 CDN 依赖、不保存 Key 明文到 `localStorage` 或 `sessionStorage`，新生成的 API Key 仅在创建响应中展示一次。
-- 服务端默认附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `Content-Security-Policy`。
+- 服务端默认附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `Content-Security-Policy`（对外地址为 HTTPS 时附加 HSTS）；JSON 请求体默认限制 4 MiB、`/proxy/` 限制 64 MiB，上传与 Ollama 由各自处理器限额。
 - API Key 在数据库内只保存前缀与 SHA-256 摘要，校验采用 `hmac.compare_digest`；网关日志与任务摘要不输出明文 Key、`Authorization` 头及服务器本地路径。
 - 上传文件采用分块流式落盘并在超限时立即删除；产物下载（含 `/v1/jobs/*` 与 `/v1/sso/jobs/*`）严格校验路径仍在任务 `output` 目录内并拒绝任何符号链接；过期清理同样不跟随符号链接。
 - 产物保留策略：已结束任务的渲染/工作流产物默认在本地保留 `ARTIFACT_RETENTION_HOURS=24` 小时。后台每 `ARTIFACT_CLEANUP_INTERVAL_SECONDS=300` 秒（以及启动时）检查一次，到期安全删除该任务的 `work/output` 目录，清空数据库中的 `artifacts` 列表并记录 `artifacts_cleaned_at`；任务元数据、用量与错误信息继续保留至 `JOB_RETENTION_DAYS`（默认 7 天）。清理后任务详情显示产物已清理，原下载链接返回 `404`；`queued` / `running` 任务不会被清理。设置 `ARTIFACT_RETENTION_HOURS<=0` 可关闭产物自动清理。
@@ -367,6 +436,9 @@ OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1
 - `SSO_ENABLED=false` 时，所有 `/v1/sso/*` 接口返回 `403`（`error.code: sso_disabled`）。
 
 ### SSO 页面与 API 路由清单
+
+<details>
+<summary><b>展开路由清单</b></summary>
 
 - 页面与静态资源：
   - `GET /`：`Accept` 含 `text/html` 返回控制台 SPA，否则返回服务信息 JSON
@@ -388,6 +460,8 @@ OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1
   - `POST /v1/sso/keys/{key_id}/reset-usage` / `POST /v1/sso/keys/{key_id}/owner`：管理员重置用量与绑定/解绑快捷端点（保留 admin 校验，不做绑定门禁）
   - `GET /v1/sso/admin/jobs` / `POST /v1/sso/admin/jobs/{job_id}/cancel`：查看与取消全部任务
   - `GET /v1/sso/admin/containers` / `GET /v1/sso/admin/audit` / `GET /v1/sso/admin/containers/images` / `POST /v1/sso/admin/containers/images/pull`：全局容器查询、审计日志、镜像列表与受控拉取
+
+</details>
 
 ### 强制绑定 API Key 门禁与绑定接口
 
@@ -443,6 +517,70 @@ OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1
 - **自建限制**：普通用户通过 `POST /v1/sso/keys` 创建的 Key 自动设 `owner_id = 当前用户 ID`，scopes 仅允许 `blender`、`comfyui`、`ollama` 的非空子集（含 `admin` 会被拒绝 `403`）；默认配额 `SSO_SELF_SERVICE_DEFAULT_GPU_SECONDS`（3600 秒）、默认单次上限 `SSO_SELF_SERVICE_DEFAULT_MAX_CALL_SECONDS`（1800 秒）、默认排队上限 `DEFAULT_MAX_QUEUE_WAIT_SECONDS`（300 秒）、默认上传上限 `DEFAULT_MAX_UPLOAD_BYTES`（512 MiB）；普通用户传入自定义限额、配额、备注或 `owner_id` 会被拒绝 `403`。
 - **操作权限边界**：普通用户对自有 Key 仅允许重命名（`name`）、启用/禁用（`enabled`）和吊销（`revoke`），传入其他修改字段返回 `403`；访问他人 Key、任务或产物返回 `404`（不泄露存在性）。管理员可管理全部 Key 与任务，且可将 Key 绑定到已登录过的 SSO 用户或解绑为未绑定状态。
 - **兼容性与幂等迁移**：`Database.init_schema()` 会幂等创建 `sso_users` 表，并通过 `PRAGMA table_info(api_keys)` 检查后为旧库追加 `owner_id` 列与 `idx_api_keys_owner` 索引；可重复执行、不丢数据、无需停机。历史未绑定 Key 保持 `owner_id = NULL` 且照常可用，`/v1/me` 与 `/v1/admin/keys` 返回只读字段 `owner_id` 与 `owner`（未绑定时均为 `null`），原有 Bearer `/v1/admin/*` 与每周配额重置机制保持完全兼容。
+
+## 目录结构
+
+<details>
+<summary><b>展开项目目录树</b></summary>
+
+```text
+k11s/
+├── app/
+│   ├── main.py              # FastAPI 入口、lifespan、安全响应头
+│   ├── config.py            # 环境变量与 .env 读取
+│   ├── db.py                # SQLite WAL 存储层
+│   ├── security.py          # Key 哈希校验、路径防穿越与防 symlink 清理
+│   ├── auth.py              # Bearer 鉴权与 scope 依赖注入
+│   ├── sso.py               # Authentik forward_auth 身份解析、代理密钥校验与用户 upsert
+│   ├── host.py              # 宿主机 CPU、内存、负载与运行时长指标采集（/proc）
+│   ├── gpu.py               # 全局 GPU FIFO 租约仲裁、配额与有效超时计算
+│   ├── jobs.py              # 任务队列、状态流转、过期清理
+│   ├── containers.py        # 容器运行时抽象、安全封装、容量账本与周期对账
+│   ├── training.py          # 训练资产登记、recipe/resume 校验与产物检查
+│   ├── transfer.py          # 上传解包、产物打包与临时文件清理
+│   ├── models.py            # 请求与响应 Schema、参数白名单校验
+│   ├── errors.py            # 统一 JSON 错误体与异常映射
+│   ├── cli.py               # 密钥与数据库初始化 CLI
+│   ├── backends/
+│   │   ├── systemd.py       # systemctl 启停封装、nvidia-smi 只读探测
+│   │   ├── blender.py       # Docker 渲染与 ffmpeg NVENC 编码
+│   │   ├── comfyui.py       # ComfyUI 上传、提交、轮询、中断与产物回收
+│   │   ├── ollama.py        # Ollama 白名单代理、流式透传与模型卸载
+│   │   ├── training.py      # 训练容器隔离执行与 checkpoint 登记
+│   │   └── artifacts.py     # 产物目录扫描
+│   ├── routers/
+│   │   ├── public.py        # /, /healthz, /admin, /v1/me, /v1/capabilities
+│   │   ├── sso.py           # /v1/sso/* 用户自助与 SSO 管理员接口
+│   │   ├── admin.py         # /v1/admin/* 管理接口
+│   │   ├── jobs.py          # /v1/jobs/* 统一任务查询与产物下载
+│   │   ├── containers.py    # /v1/containers* 容器托管 Bearer 接口
+│   │   ├── training.py      # /v1/training/* 与 /v1/admin/training/* 训练接口
+│   │   ├── blender.py       # POST /v1/blender/jobs
+│   │   ├── comfyui.py       # POST /v1/comfyui/jobs
+│   │   └── ollama.py        # /v1/ollama/* 白名单代理
+│   └── static/
+│       ├── index.html       # 自包含 SSO 管理与自助 SPA（无外部 CDN）
+│       ├── app.css          # 运维控制台主题与响应式样式
+│       └── app.js           # 前端交互逻辑
+├── scripts/
+│   └── render_setup.py      # Blender 无头渲染参数注入脚本
+├── deploy/
+│   ├── gpu-gateway.service  # systemd 服务单元模板
+│   └── sudoers.gpugw        # gpugw 专用 sudoers 规则模板
+├── docs/
+│   ├── assets/console.png         # 控制台界面预览截图
+│   ├── CONTAINER_HOST_API.md      # 容器托管 Host API 设计与接口说明
+│   ├── CONTAINER_HOST_ROADMAP.md  # 容器托管 API 演进规划
+│   └── TRAINING_API.md            # 训练任务 API 说明
+├── .github/workflows/ci.yml       # GitHub Actions 离线测试
+├── tests/                   # 离线 pytest 测试集
+├── requirements.txt
+├── requirements-dev.txt
+├── LICENSE
+└── .env.example
+```
+
+</details>
 
 ## 已知限制
 
