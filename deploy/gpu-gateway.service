@@ -1,0 +1,26 @@
+[Unit]
+Description=GPU Unified API Gateway (Blender / ComfyUI / Ollama)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gpugw
+Group=gpugw
+WorkingDirectory=/opt/gpu-gateway
+EnvironmentFile=/opt/gpu-gateway/.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/opt/gpu-gateway
+ExecStart=/opt/gpu-gateway/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillMode=mixed
+
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=/opt/gpu-gateway/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+# 安装到 /etc/sudoers.d/gpugw，权限必须为 0440，并用 visudo -cf 校验
+gpugw ALL=(root) NOPASSWD: /usr/bin/systemctl start comfyui.service, /usr/bin/systemctl stop comfyui.service, /usr/bin/systemctl start ollama.service, /usr/bin/systemctl stop ollama.service

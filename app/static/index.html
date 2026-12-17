@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GPU Gateway 控制台</title>
+  <link rel="stylesheet" href="/static/app.css" />
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#content">跳到正文</a>
+  <aside data-od-id="sidebar">
+    <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 8h8v8H8zM8 1v3m8-3v3M8 20v3m8-3v3M1 8h3m-3 8h3M20 8h3m-3 8h3"/></svg>GPU Gateway</div>
+      <nav id="navigation" class="tabs hidden" aria-label="主导航">
+        <button class="tab-btn active" aria-current="page" type="button" data-tab="overview"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>概览</button>
+        <button class="tab-btn" type="button" data-tab="keys"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 12a5 5 0 1 0-2-2L3 19v2h4v-3h3v-3h2zM17 7h.1"/></svg>我的 API Key</button>
+        <button class="tab-btn" type="button" data-tab="jobs"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 4l1 1 2-2M3 11l1 1 2-2M3 19h2"/></svg>任务</button>
+        <button class="tab-btn" type="button" data-tab="containers"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>容器</button>
+        <button id="admin-tab-btn" class="tab-btn hidden" type="button" data-tab="admin"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l9 4v6q0 6-9 10-9-4-9-10V6zM8 12l3 3 5-6"/></svg>管理后台</button>
+      </nav>
+    <div class="account">
+      <div id="user-badge" class="user-badge hidden">
+        <div class="user-meta">
+          <span id="user-display-name" class="user-name">-</span>
+          <span id="user-email" class="user-email">-</span>
+        </div>
+        <span id="user-role-pill" class="badge">普通用户</span>
+      </div>
+      <div class="utilities">
+        <button id="refresh-all-btn" class="btn btn-secondary hidden" type="button"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 5v6h-6M20 11a8 8 0 1 0-2 7"/></svg>刷新</button>
+        <a id="logout-link" class="btn btn-ghost btn-sm hidden" href="/outpost.goauthentik.io/sign_out">退出登录</a>
+      </div>
+    </div>
+  </aside>
+  <header class="topbar" data-od-id="header">
+    <h1 id="page-title" tabindex="-1">控制台</h1>
+    <span id="sync-status" role="status">正在检查登录状态…</span>
+    <a href="/docs" target="_blank" rel="noopener">API 文档<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></svg></a>
+  </header>
+  <div id="toast-area" class="toast-area" role="status"></div>
+  <main id="content" tabindex="-1" class="container">
+    <section id="auth-gate" class="card auth-gate hidden">
+      <h2 id="auth-gate-title">需要 SSO 登录</h2>
+      <p id="auth-gate-desc" class="muted">
+        当前请求未携带有效的 Authentik SSO 身份信息。请通过网关入口完成统一认证后刷新页面。
+      </p>
+      <div class="auth-gate-actions">
+        <button id="retry-auth-btn" class="btn btn-primary" type="button">重新检查登录状态</button>
+        <a class="btn btn-secondary" href="/outpost.goauthentik.io/start">前往 SSO 登录</a>
+        <a class="btn btn-ghost" href="/docs" target="_blank" rel="noopener">查看 API 文档</a>
+      </div>
+    </section>
+
+    <section id="binding-gate" class="card auth-gate hidden">
+      <div class="card-header">
+        <h2>绑定 API Key</h2>
+        <span class="badge badge-warn">首次使用需绑定</span>
+      </div>
+      <p class="muted">
+        请用已有的 API Key 绑定当前 SSO 账号。没有 Key 请联系管理员。密钥仅用于一次校验，不会写入浏览器本地存储。
+      </p>
+      <form id="bind-key-form" class="form-stack" style="margin-top:14px">
+        <div class="field">
+          <label for="bind-api-key-input">API Key</label>
+          <input
+            id="bind-api-key-input"
+            name="api_key"
+            type="password"
+            autocomplete="off"
+            required
+            placeholder="gpuk_xxxxxxxx_..."
+          />
+        </div>
+        <div id="bind-error-box" class="error-banner hidden" role="alert"></div>
+        <div class="auth-gate-actions">
+          <button id="bind-submit-btn" class="btn btn-primary" type="submit">绑定并进入控制台</button>
+          <a class="btn btn-ghost" href="/docs" target="_blank" rel="noopener">查看 API 文档</a>
+        </div>
+      </form>
+    </section>
+
+    <div id="app-shell" class="hidden">
+      <!-- Tab: Overview -->
+      <section data-od-id="overview" id="tab-overview" class="tab-panel">
+        <article id="admin-optional-bind-notice" class="card notice-banner hidden">
+          <div class="card-header" style="margin-bottom:0">
+            <div>
+              <strong>尚未绑定个人 API Key。</strong>
+              <span class="muted small">管理员可直接使用控制台。要统计个人配额，请绑定或创建 Key。</span>
+            </div>
+            <button class="btn btn-secondary btn-sm" type="button" data-jump-tab="keys">管理 API Key</button>
+          </div>
+        </article>
+          <article class="card">
+            <div class="card-header">
+              <h2>本周期 GPU 配额</h2>
+              <span id="ov-key-count" class="muted small">-</span>
+            </div>
+            <div id="ov-quota-summary"></div>
+          </article>
+
+        <div class="grid-cards grid-2">
+          <article class="card">
+            <div class="card-header">
+              <h2>GPU 仲裁与队列状态</h2>
+              <span id="ov-arbiter-pill" class="badge">-</span>
+            </div>
+            <div id="ov-arbiter-body"></div>
+          </article>
+
+          <article id="host-load-card" class="card">
+            <div class="card-header">
+              <h2>主机负载</h2>
+              <span id="ov-host-uptime" class="muted small">-</span>
+            </div>
+            <div id="ov-host-body"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>后端服务与显卡</h2>
+          </div>
+          <div id="ov-backends-body"></div>
+        </article>
+
+        <div class="grid-cards">
+          <article class="card">
+            <div class="card-header">
+              <h2>周期配额重置</h2>
+              <span id="ov-reset-pending" class="badge">-</span>
+            </div>
+            <dl id="ov-reset-dl" class="kv-list"></dl>
+          </article>
+          <article class="card">
+            <div class="card-header">
+              <h2>当前身份</h2>
+              <span id="ov-role-pill" class="badge">-</span>
+            </div>
+            <dl id="ov-user-dl" class="kv-list"></dl>
+          </article>
+
+        </div>
+        <article class="card">
+          <div class="card-header">
+            <h2>快速接入参考</h2>
+          </div>
+          <div class="docs-grid">
+            <div class="doc-item">
+              <div class="doc-title">API 文档与规范</div>
+              <div class="doc-links">
+                <a href="/docs" target="_blank" rel="noopener">Swagger UI (/docs)</a>
+                <a href="/openapi.json" target="_blank" rel="noopener">OpenAPI JSON (/openapi.json)</a>
+                <a href="/healthz" target="_blank" rel="noopener">健康检查 (/healthz)</a>
+              </div>
+            </div>
+            <div class="doc-item">
+              <div class="doc-title">查询当前 Key 配额</div>
+              <pre class="code-block">curl -sS -H "Authorization: Bearer gpuk_xxx" /v1/me</pre>
+            </div>
+            <div class="doc-item">
+              <div class="doc-title">Ollama OpenAI 兼容入口</div>
+              <pre class="code-block">base_url: &lt;gateway&gt;/v1/ollama/v1
+api_key: gpuk_xxx</pre>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- Tab: My Keys -->
+      <section data-od-id="keys" id="tab-keys" class="tab-panel hidden">
+        <article class="card">
+          <div class="card-header">
+            <h2>创建自用 API Key</h2>
+            <span id="self-defaults-hint" class="muted small"></span>
+          </div>
+          <form id="create-self-key-form" class="form-grid">
+            <div class="field">
+              <label for="self-key-name">Key 名称</label>
+              <input id="self-key-name" name="name" type="text" required maxlength="120" placeholder="例如：my-blender-workstation" />
+            </div>
+            <div class="field">
+              <span class="field-label">权限</span>
+              <div role="group" aria-label="权限" class="checkbox-row">
+                <label class="check-label"><input type="checkbox" name="scopes" value="blender" checked /> blender</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="comfyui" checked /> comfyui</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="ollama" checked /> ollama</label>
+              </div>
+            </div>
+            <div class="field form-actions-end">
+              <button class="btn btn-primary" type="submit">生成新 Key</button>
+            </div>
+          </form>
+
+          <div id="self-secret-banner" class="secret-banner hidden">
+            <div class="secret-banner-head">
+              <strong>新 API Key 已生成（仅展示一次，请立即保存，关闭后无法再次查看）</strong>
+              <button id="dismiss-self-secret" class="btn btn-ghost btn-sm" type="button">关闭提示</button>
+            </div>
+            <div class="secret-value-row">
+              <code id="self-secret-value"></code>
+              <button id="copy-self-secret" class="btn btn-secondary btn-sm" type="button">复制</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>绑定已有 API Key</h2>
+            <span id="keys-bind-hint" class="muted small">将已有的 gpuk_... 密钥绑定到当前 SSO 账号</span>
+          </div>
+          <form id="optional-bind-key-form" class="form-grid">
+            <div class="field">
+              <label for="optional-bind-api-key-input">API Key</label>
+              <input
+                id="optional-bind-api-key-input"
+                name="api_key"
+                type="password"
+                autocomplete="off"
+                required
+                placeholder="gpuk_xxxxxxxx_..."
+              />
+            </div>
+            <div class="field form-actions-end">
+              <button class="btn btn-secondary" type="submit">绑定到当前账号</button>
+            </div>
+          </form>
+          <div id="optional-bind-error-box" class="error-banner hidden" style="margin-top:10px" role="alert"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>我的 API Key 列表</h2>
+            <button id="reload-self-keys-btn" class="btn btn-secondary btn-sm" type="button">刷新列表</button>
+          </div>
+          <div id="self-keys-container" class="table-wrap"></div>
+        </article>
+      </section>
+
+      <!-- Tab: Jobs -->
+      <section data-od-id="jobs" id="tab-jobs" class="tab-panel hidden">
+        <article class="card">
+          <div class="card-header">
+            <h2>我的任务列表</h2>
+            <div class="filter-row">
+              <select id="jobs-status-filter" aria-label="按状态筛选">
+                <option value="">全部状态</option>
+                <option value="queued">排队中</option>
+                <option value="running">运行中</option>
+                <option value="succeeded">已完成</option>
+                <option value="failed">失败</option>
+                <option value="canceled">已取消</option>
+                <option value="timed_out">已超时</option>
+              </select>
+              <select id="jobs-key-filter" aria-label="按 Key 筛选">
+                <option value="">全部自有 Key</option>
+              </select>
+              <button id="reload-jobs-btn" class="btn btn-secondary btn-sm" type="button">查询</button>
+            </div>
+          </div>
+          <div id="jobs-table-container" class="table-wrap"></div>
+          <div id="jobs-pagination" class="pagination"></div>
+        </article>
+      </section>
+
+      <!-- Tab: Containers -->
+      <section data-od-id="containers" id="tab-containers" class="tab-panel hidden">
+        <article id="containers-disabled-banner" class="card notice-banner hidden">
+          <strong>容器托管功能未启用</strong>
+          <p class="muted small" style="margin:6px 0 0">当前服务端未开启容器托管（CONTAINER_ENABLED=false），其他控制台功能不受影响。</p>
+        </article>
+
+        <div id="user-containers-section" class="form-stack" style="gap:18px">
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>注册新容器</h2>
+                <p id="ct-key-hint" class="muted small" style="margin:4px 0 0">创建后处于已停止状态，需手动启动；如声明端口，请确认服务端已开启端口发布。</p>
+              </div>
+              <button id="ct-toggle-create-btn" class="btn btn-secondary btn-sm" type="button" aria-controls="ct-create-panel" aria-expanded="false">展开创建表单</button>
+            </div>
+            <div id="ct-create-panel" class="hidden">
+              <form id="create-container-form" class="form-grid form-grid-wide">
+                <div class="field">
+                  <label for="ct-key-id">所属 API Key</label>
+                  <select id="ct-key-id" name="key_id" required></select>
+                </div>
+                <div class="field">
+                  <label for="ct-name">容器名称</label>
+                  <input id="ct-name" name="name" type="text" required maxlength="64" placeholder="例如：dev-worker-1" />
+                </div>
+                <div class="field">
+                  <label for="ct-image">镜像</label>
+                  <input id="ct-image" name="image" type="text" required maxlength="256" placeholder="例如：alpine:3.20" />
+                </div>
+                <div class="field">
+                  <label for="ct-working-dir">工作目录 (可选)</label>
+                  <input id="ct-working-dir" name="working_dir" type="text" maxlength="256" placeholder="/workspace" />
+                </div>
+                <div class="field field-span-2">
+                  <label for="ct-command">启动命令 (空格分隔或 JSON 数组)</label>
+                  <input id="ct-command" name="command" type="text" placeholder='例如：python3 -m http.server 或 ["python3"]' />
+                </div>
+                <div class="field field-span-2">
+                  <label for="ct-args">命令参数 (可选，空格分隔或 JSON 数组)</label>
+                  <input id="ct-args" name="args" type="text" placeholder='例如：8080 或 ["--bind","0.0.0.0"]' />
+                </div>
+                <div class="field">
+                  <label for="ct-cpu-cores">CPU 核数</label>
+                  <input id="ct-cpu-cores" name="cpu_cores" type="number" step="0.1" min="0.1" max="64" value="1.0" required />
+                </div>
+                <div class="field">
+                  <label for="ct-memory-mib">内存 (MiB)</label>
+                  <input id="ct-memory-mib" name="memory_mib" type="number" min="32" max="262144" value="512" required />
+                </div>
+                <div class="field">
+                  <label for="ct-gpu-mode">GPU 模式</label>
+                  <select id="ct-gpu-mode" name="gpu_mode">
+                    <option value="none">none (无 GPU)</option>
+                    <option value="exclusive">exclusive (独占 GPU)</option>
+                    <option value="shared">shared (共享 GPU)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ct-vram-budget">显存预算 (MiB)</label>
+                  <input aria-describedby="ct-vram-hint" id="ct-vram-budget" name="vram_budget_mib" type="number" min="0" max="262144" placeholder="shared 模式必填 (>=256)" />
+                </div>
+                <div class="field">
+                  <label for="ct-pids-limit">PID 上限</label>
+                  <input id="ct-pids-limit" name="pids_limit" type="number" min="16" max="4096" value="128" required />
+                </div>
+                <div class="field">
+                  <label for="ct-shm-size">SHM 大小 (MiB)</label>
+                  <input id="ct-shm-size" name="shm_size_mib" type="number" min="16" max="4096" value="64" required />
+                </div>
+                <div class="field">
+                  <label for="ct-max-runtime">最大运行时长 (秒，可选)</label>
+                  <input id="ct-max-runtime" name="max_runtime_seconds" type="number" min="1" max="86400" placeholder="留空使用默认" />
+                </div>
+                <div class="field">
+                  <label for="ct-profile">用途 (profile)</label>
+                  <select id="ct-profile" name="profile">
+                    <option value="test">test (默认：空闲休眠/到期销毁)</option>
+                    <option value="production">production (默认持久运行)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ct-auto-sleep">空闲休眠 (秒，可选)</label>
+                  <input id="ct-auto-sleep" name="auto_sleep_seconds" type="number" min="0" max="2592000" placeholder="留空按 profile 默认；0 禁用" />
+                </div>
+                <div class="field">
+                  <label for="ct-destroy-after">停止后销毁 (秒，可选)</label>
+                  <input id="ct-destroy-after" name="destroy_after_seconds" type="number" min="0" max="2592000" placeholder="留空按 profile 默认；0 禁用" />
+                </div>
+                <div class="field">
+                  <label class="check-label" for="ct-persistent"><input id="ct-persistent" name="persistent" type="checkbox" /> persistent (禁止自动销毁，保留卷)</label>
+                </div>
+                <div class="field">
+                  <label for="ct-ports">发布端口 (逗号分隔，仅 127.0.0.1/tcp)</label>
+                  <input id="ct-ports" name="ports" type="text" placeholder="例如：8080,8000" />
+                </div>
+                <div class="field field-span-2">
+                  <label for="ct-volumes">受管卷 (每行一条：name:/mount/path 或 name:/mount/path:ro)</label>
+                  <textarea id="ct-volumes" name="volumes" rows="2" placeholder="workspace:/workspace&#10;cache:/cache:ro"></textarea>
+                </div>
+                <div class="field field-span-2">
+                  <label for="ct-env">环境变量 (每行一条 KEY=VALUE，仅提交不回显)</label>
+                  <textarea id="ct-env" name="env" rows="2" placeholder="APP_ENV=prod"></textarea>
+                </div>
+                <div class="field field-span-full">
+                  <p id="ct-vram-hint" class="muted small" style="margin:0">提示：vram_budget_mib 仅作网关预算账本与调度提示；shared 模式必填 (>=256 MiB)。</p>
+                  <div id="ct-create-error-box" class="error-banner hidden" role="alert"></div>
+                </div>
+                <div class="field form-actions-end">
+                  <button id="ct-create-submit-btn" class="btn btn-primary" type="submit">创建容器</button>
+                </div>
+              </form>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>我的容器列表</h2>
+              <div class="filter-row">
+                <select id="ct-state-filter" aria-label="按容器状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="running">运行中</option>
+                  <option value="stopped">已停止</option>
+                  <option value="starting">启动中</option>
+                  <option value="stopping">停止中</option>
+                  <option value="failed">失败</option>
+                  <option value="exited">已退出</option>
+                  <option value="missing">未找到</option>
+                  <option value="destroyed">已销毁</option>
+                </select>
+                <label class="check-label"><input id="ct-include-destroyed" type="checkbox" /> 包含已销毁</label>
+                <button id="reload-containers-btn" class="btn btn-secondary btn-sm" type="button">刷新</button>
+              </div>
+            </div>
+            <p id="ct-quota-hint" class="muted small" style="margin:0 0 8px"></p>
+            <div id="containers-table-container" class="table-wrap"></div>
+            <div id="containers-pagination" class="pagination"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Tab: Admin -->
+      <section data-od-id="admin" id="tab-admin" class="tab-panel hidden">
+        <nav class="jump" aria-label="管理后台分区">
+          <a href="#manage-status">系统状态</a>
+          <a href="#manage-users">用户</a>
+          <a href="#manage-create">创建 Key</a>
+          <a href="#manage-keys">Key 管理</a>
+          <a href="#manage-jobs">任务</a>
+          <a href="#manage-containers">容器</a>
+          <a href="#manage-images">镜像</a>
+          <a href="#manage-audit">审计</a>
+        </nav>
+        <article id="manage-status" tabindex="-1" class="card">
+          <div class="card-header">
+            <h2>系统状态与用量汇总</h2>
+            <button id="reload-admin-status-btn" class="btn btn-secondary btn-sm" type="button">刷新状态</button>
+          </div>
+          <div id="admin-status-body"></div>
+        </article>
+
+        <article id="manage-users" tabindex="-1" class="card">
+          <div class="card-header">
+            <h2>SSO 用户列表</h2>
+            <button id="reload-admin-users-btn" class="btn btn-secondary btn-sm" type="button">刷新用户</button>
+          </div>
+          <div id="admin-users-container" class="table-wrap"></div>
+        </article>
+
+        <article id="manage-create" tabindex="-1" class="card">
+          <div class="card-header">
+            <h2>创建 API Key</h2>
+          </div>
+          <form id="create-admin-key-form" class="form-grid form-grid-wide">
+            <div class="field">
+              <label for="adm-key-name">Key 名称</label>
+              <input id="adm-key-name" name="name" type="text" required maxlength="120" placeholder="例如：user-key" />
+            </div>
+            <div class="field">
+              <label for="adm-key-owner">归属 SSO 用户 (可选)</label>
+              <select id="adm-key-owner" name="owner_id">
+                <option value="">未绑定 (公共/遗留)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="adm-key-limit">GPU 配额秒数 (留空不限)</label>
+              <input id="adm-key-limit" name="gpu_seconds_limit" type="number" min="0" placeholder="不限" />
+            </div>
+            <div class="field">
+              <label for="adm-key-max-call">单次上限 (秒)</label>
+              <input id="adm-key-max-call" name="max_call_seconds" type="number" min="1" max="86400" placeholder="默认 1800" />
+            </div>
+            <div class="field">
+              <label for="adm-key-max-wait">排队上限 (秒)</label>
+              <input id="adm-key-max-wait" name="max_queue_wait_seconds" type="number" min="1" max="86400" placeholder="默认 300" />
+            </div>
+            <div class="field">
+              <label for="adm-key-max-upload">上传上限 (字节)</label>
+              <input id="adm-key-max-upload" name="max_upload_bytes" type="number" min="1024" placeholder="默认 536870912" />
+            </div>
+            <div class="field">
+              <span class="field-label">权限</span>
+              <div role="group" aria-label="权限" class="checkbox-row">
+                <label class="check-label"><input type="checkbox" name="scopes" value="blender" checked /> blender</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="comfyui" checked /> comfyui</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="ollama" checked /> ollama</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="containers" /> containers</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="training" /> training</label>
+                <label class="check-label"><input type="checkbox" name="scopes" value="admin" /> admin</label>
+              </div>
+            </div>
+            <div class="field">
+              <label for="adm-key-notes">备注</label>
+              <input id="adm-key-notes" name="notes" type="text" maxlength="1000" placeholder="可选备注" />
+            </div>
+            <div class="field form-actions-end">
+              <button class="btn btn-primary" type="submit">创建 Key</button>
+            </div>
+          </form>
+
+          <div id="admin-secret-banner" class="secret-banner hidden">
+            <div class="secret-banner-head">
+              <strong>新 API Key 已生成（仅展示一次，请妥善保存）</strong>
+              <button id="dismiss-admin-secret" class="btn btn-ghost btn-sm" type="button">关闭提示</button>
+            </div>
+            <div class="secret-value-row">
+              <code id="admin-secret-value"></code>
+              <button id="copy-admin-secret" class="btn btn-secondary btn-sm" type="button">复制</button>
+            </div>
+          </div>
+        </article>
+
+        <article id="manage-keys" tabindex="-1" class="card">
+          <div class="card-header">
+            <h2>全部 API Key 管理</h2>
+            <div class="filter-row">
+              <select id="admin-keys-owner-filter" aria-label="按归属用户筛选">
+                <option value="">全部用户</option>
+              </select>
+              <button id="reload-admin-keys-btn" class="btn btn-secondary btn-sm" type="button">刷新 Key</button>
+            </div>
+          </div>
+          <div id="admin-keys-container" class="table-wrap"></div>
+        </article>
+
+        <article id="manage-jobs" tabindex="-1" class="card">
+          <div class="card-header">
+            <h2>全部任务监控</h2>
+            <div class="filter-row">
+              <select id="admin-jobs-status-filter" aria-label="管理员任务状态筛选">
+                <option value="">全部状态</option>
+                <option value="queued">排队中</option>
+                <option value="running">运行中</option>
+                <option value="succeeded">已完成</option>
+                <option value="failed">失败</option>
+                <option value="canceled">已取消</option>
+                <option value="timed_out">已超时</option>
+              </select>
+              <select id="admin-jobs-owner-filter" aria-label="管理员任务用户筛选">
+                <option value="">全部用户</option>
+              </select>
+              <button id="reload-admin-jobs-btn" class="btn btn-secondary btn-sm" type="button">查询</button>
+            </div>
+          </div>
+          <div id="admin-jobs-container" class="table-wrap"></div>
+          <div id="admin-jobs-pagination" class="pagination"></div>
+        </article>
+
+        <article id="admin-containers-disabled-banner" class="card notice-banner hidden">
+          <strong>容器托管功能未启用</strong>
+          <p class="muted small" style="margin:6px 0 0">当前服务端未开启容器托管（CONTAINER_ENABLED=false），容器监控、镜像管理与审计日志不可用。</p>
+        </article>
+
+        <div id="admin-containers-section" class="form-stack" style="gap:18px">
+          <article id="manage-containers" tabindex="-1" class="card">
+            <div class="card-header">
+              <h2>全局容器监控</h2>
+              <div class="filter-row">
+                <input id="adm-ct-key-filter" type="text" placeholder="按 Key ID 筛选" aria-label="按 Key ID 筛选容器" />
+                <select id="adm-ct-state-filter" aria-label="管理员容器状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="running">运行中</option>
+                  <option value="stopped">已停止</option>
+                  <option value="starting">启动中</option>
+                  <option value="stopping">停止中</option>
+                  <option value="failed">失败</option>
+                  <option value="exited">已退出</option>
+                  <option value="missing">未找到</option>
+                  <option value="destroyed">已销毁</option>
+                </select>
+                <label class="check-label"><input id="adm-ct-include-destroyed" type="checkbox" checked /> 包含已销毁</label>
+                <button id="reload-admin-containers-btn" class="btn btn-secondary btn-sm" type="button">查询</button>
+              </div>
+            </div>
+            <div id="admin-containers-container" class="table-wrap"></div>
+            <div id="admin-containers-pagination" class="pagination"></div>
+          </article>
+
+          <article id="manage-images" tabindex="-1" class="card">
+            <div class="card-header">
+              <div>
+                <h2>本地镜像与拉取管理</h2>
+                <p class="muted small" style="margin:4px 0 0">服务器开启在线拉取后，只能拉取白名单内的镜像。</p>
+              </div>
+              <button id="reload-admin-images-btn" class="btn btn-secondary btn-sm" type="button">刷新镜像</button>
+            </div>
+            <form id="admin-pull-image-form" class="inline-pull-form">
+              <input aria-label="镜像名称" id="adm-pull-image-input" type="text" required maxlength="256" placeholder="输入待拉取镜像，例如：alpine:3.20" />
+              <button id="adm-pull-image-btn" class="btn btn-primary btn-sm" type="submit">拉取镜像</button>
+            </form>
+            <div id="admin-images-container" class="table-wrap"></div>
+          </article>
+
+          <article id="manage-audit" tabindex="-1" class="card">
+            <div class="card-header">
+              <h2>容器操作审计日志</h2>
+              <div class="filter-row">
+                <input id="adm-audit-action-filter" type="text" placeholder="按 action 筛选" aria-label="按审计动作筛选" />
+                <input id="adm-audit-target-filter" type="text" placeholder="按 target_id 筛选" aria-label="按目标 ID 筛选" />
+                <button id="reload-admin-audit-btn" class="btn btn-secondary btn-sm" type="button">查询</button>
+              </div>
+            </div>
+            <div id="admin-audit-container" class="table-wrap"></div>
+            <div id="admin-audit-pagination" class="pagination"></div>
+          </article>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Modal: Job Detail & Artifacts -->
+  <div id="job-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="job-modal-title">
+    <div class="modal-backdrop" data-close-modal="job-modal"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="job-modal-title">任务详情</h3>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="job-modal">关闭</button>
+      </div>
+      <div id="job-modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Admin Edit Key -->
+  <div id="edit-key-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="edit-key-modal-title">
+    <div class="modal-backdrop" data-close-modal="edit-key-modal"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="edit-key-modal-title">编辑 API Key</h3>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="edit-key-modal">关闭</button>
+      </div>
+      <form id="edit-key-form" class="modal-body form-stack">
+        <input id="edit-key-id" type="hidden" />
+        <div class="field">
+          <label for="edit-key-name">名称</label>
+          <input id="edit-key-name" type="text" required maxlength="120" />
+        </div>
+        <div class="field">
+          <label for="edit-key-owner">归属 SSO 用户</label>
+          <select id="edit-key-owner"></select>
+        </div>
+        <div class="field">
+          <span class="field-label">权限</span>
+          <div id="edit-key-scopes" role="group" aria-label="权限" class="checkbox-row">
+            <label class="check-label"><input type="checkbox" value="blender" /> blender</label>
+            <label class="check-label"><input type="checkbox" value="comfyui" /> comfyui</label>
+            <label class="check-label"><input type="checkbox" value="ollama" /> ollama</label>
+            <label class="check-label"><input type="checkbox" value="containers" /> containers</label>
+            <label class="check-label"><input type="checkbox" value="training" /> training</label>
+            <label class="check-label"><input type="checkbox" value="admin" /> admin</label>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label for="edit-key-limit">GPU 配额秒数</label>
+            <input id="edit-key-limit" type="number" min="0" placeholder="留空不改" />
+          </div>
+          <div class="field form-actions-end">
+            <label class="check-label"><input id="edit-key-unlimited" type="checkbox" /> 设为不限配额</label>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label for="edit-key-max-call">单次上限 (秒)</label>
+            <input id="edit-key-max-call" type="number" min="1" max="86400" required />
+          </div>
+          <div class="field">
+            <label for="edit-key-max-wait">排队上限 (秒)</label>
+            <input id="edit-key-max-wait" type="number" min="1" max="86400" required />
+          </div>
+        </div>
+        <div class="field">
+          <label for="edit-key-max-upload">上传上限 (字节)</label>
+          <input id="edit-key-max-upload" type="number" min="1024" required />
+        </div>
+        <div class="field">
+          <label for="edit-key-notes">备注</label>
+          <input id="edit-key-notes" type="text" maxlength="1000" />
+        </div>
+        <div class="field">
+          <label class="check-label"><input id="edit-key-enabled" type="checkbox" /> 启用该 Key</label>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-secondary" type="button" data-close-modal="edit-key-modal">取消</button>
+          <button class="btn btn-primary" type="submit">保存修改</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Container Logs -->
+  <div id="container-logs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ct-logs-modal-title">
+    <div class="modal-backdrop" data-close-modal="container-logs-modal"></div>
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h3 id="ct-logs-modal-title">容器日志</h3>
+        <div class="filter-row">
+          <label class="check-label"><input id="ct-logs-timestamps" type="checkbox" /> 显示时间戳</label>
+          <button id="ct-logs-refresh-btn" class="btn btn-secondary btn-sm" type="button">刷新日志</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-close-modal="container-logs-modal">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="ct-logs-truncated-banner" class="notice-banner hidden small">日志输出超过 256 KiB，已截断仅保留末尾内容。</div>
+        <pre id="ct-logs-pre" tabindex="0" class="log-viewer"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Destroy Container -->
+  <div id="container-destroy-modal" class="modal hidden" role="alertdialog" aria-describedby="destroy-ct-summary" aria-modal="true" aria-labelledby="ct-destroy-modal-title">
+    <div class="modal-backdrop" data-close-modal="container-destroy-modal"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="ct-destroy-modal-title">确认销毁容器</h3>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="container-destroy-modal">关闭</button>
+      </div>
+      <form id="destroy-container-form" class="modal-body form-stack">
+        <input id="destroy-ct-id" type="hidden" />
+        <p id="destroy-ct-summary" class="muted" style="margin:0"></p>
+        <label class="check-label">
+          <input id="destroy-ct-remove-volumes" type="checkbox" />
+          同时删除该容器的受管卷目录（不可恢复）
+        </label>
+        <div class="modal-foot">
+          <button class="btn btn-secondary" type="button" data-close-modal="container-destroy-modal">取消</button>
+          <button id="destroy-ct-confirm-btn" class="btn btn-danger" type="submit">确认销毁</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</body>
+</html>

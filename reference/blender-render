@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLENDER="${BLENDER_BIN:-/opt/blender/blender}"
+
+usage() {
+  cat <<'EOF'
+Usage: blender-render -i scene.blend -o outdir [options]
+
+Required:
+  -i, --input FILE        .blend file
+  -o, --outdir DIR        output directory (frames go to DIR/frame_####.png)
+
+Options:
+  -n, --name NAME         output file prefix (default: scene basename)
+  -f, --frames RANGE      frame range, e.g. 1-120 or 42 (default: from .blend)
+  -j, --step N            frame step (default: from .blend)
+  -d, --device OPTIX|CUDA GPU backend (default: OPTIX)
+  -s, --samples N         Cycles samples (default: from .blend)
+  -r, --res WxH           resolution (default: from .blend)
+  -k, --look LOOK         AgX look, e.g. "AgX - Medium High Contrast"
+  -e, --exposure EV       view exposure offset
+  -F, --format PNG|JPEG|OPEN_EXR  output format (default: PNG)
+  -o2  no. see --overwrite
+      --overwrite         re-render existing frames (default: skip existing)
+      --no-denoise        disable Cycles denoising
+      --film-transparent  transparent film
+      --fps N             fps for encode (default: 24 or scene fps)
+      --encode            encode rendered sequence to MP4 via ffmpeg NVENC
+      --mp4 NAME          mp4 filename for --encode (default: NAME.mp4)
+      --codec h264|hevc|av1  NVENC codec for --encode (default: h264)
+      --crf N             NVENC quality (0-51, lower is better, default: 19)
+  -h, --help
+EOF
+}
+
+die() { echo "blender-render: $*" >&2; exit 1; }
+
+BLEND=""
+OUTDIR=""
+NAME=""
+FRAMES=""
+STEP=""
+DEVICE="OPTIX"
+SAMPLES=""
+RES=""
+LOOK=""
+EXPOSURE=""
+FORMAT="PNG"
+OVERWRITE="0"
+DENOISE="1"
+FILM_TRANSPARENT="0"
+FPS=""
+ENCODE="0"
+MP4=""
+CODEC="h264"
+CRF="19"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i|--input) BLEND="${2:?}"; shift 2 ;;
+    -o|--outdir) OUTDIR="${2:?}"; shift 2 ;;
+    -n|--name) NAME="${2:?}"; shift 2 ;;
+    -f|--frames) FRAMES="${2:?}"; shift 2 ;;
+    -j|--step) STEP="${2:?}"; shift 2 ;;
+    -d|--device) DEVICE="${2:?}"; shift 2 ;;
+    -s|--samples) SAMPLES="${2:?}"; shift 2 ;;
+    -r|--res) RES="${2:?}"; shift 2 ;;
+    -k|--look) LOOK="${2:?}"; shift 2 ;;
+    -e|--exposure) EXPOSURE="${2:?}"; shift 2 ;;
+    -F|--format) FORMAT="${2:?}"; shift 2 ;;
+    --overwrite) OVERWRITE="1"; shift ;;
+    --no-denoise) DENOISE="0"; shift ;;
+    --film-transparent) FILM_TRANSPARENT="1"; shift ;;
+    --fps) FPS="${2:?}"; shift 2 ;;
+    --encode) ENCODE="1"; shift ;;
+    --mp4) MP4="${2:?}"; shift 2 ;;
+    --codec) CODEC="${2:?}"; shift 2 ;;
+    --crf) CRF="${2:?}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1 (use --help)" ;;
+  esac
+done
+
+[[ -n "$BLEND" ]] || die "missing --input"
+[[ -f "$BLEND" ]] || die "blend file not found: $BLEND"
+[[ -n "$OUTDIR" ]] || die "missing --outdir"
+mkdir -p "$OUTDIR"
+
+case "$DEVICE" in OPTIX|CUDA|CPU) ;; *) die "unsupported device: $DEVICE" ;; esac
+case "$FORMAT" in PNG|JPEG|OPEN_EXR) ;; *) die "unsupported format: $FORMAT" ;; esac
+
+if [[ -z "$NAME" ]]; then
+  base="$(basename "$BLEND")"
+  NAME="${base%.blend}"
+fi
+
+if [[ -z "$FPS" ]]; then
+  FPS="$("$BLENDER" -b "$BLEND" --python-expr 'import bpy; print("FPS=%d" % bpy.context.scene.render.fps)' 2>/dev/null | sed -n 's/^FPS=//p' | head -1 || true)"
+  [[ -n "$FPS" ]] || FPS=24
+fi
+
+export BL_DEVICE="$DEVICE"
+export BL_SAMPLES="$SAMPLES"
+export BL_DENOISE="$DENOISE"
+export BL_EXPOSURE="$EXPOSURE"
+export BL_RES="$RES"
+export BL_LOOK="$LOOK"
+export BL_FORMAT="$FORMAT"
+export BL_FRAMES="$FRAMES"
+export BL_STEP="$STEP"
+export BL_OVERWRITE="$OVERWRITE"
+export BL_FILM_TRANSPARENT="$FILM_TRANSPARENT"
+export BL_OUTPUT="$OUTDIR/${NAME}_"
+
+LOG="$OUTDIR/${NAME}.render.log"
+CMD=("$BLENDER" -b "$BLEND" -P "$SCRIPT_DIR/render_setup.py" -a)
+echo "[blender-render] $BLEND -> $OUTDIR/${NAME}_####.$(echo "$FORMAT" | tr 'A-Z' 'a-z')"
+echo "[blender-render] log: $LOG"
+"${CMD[@]}" 2>&1 | tee "$LOG"
+
+if [[ "$ENCODE" == "1" ]]; then
+  case "$FORMAT" in
+    PNG) PATTERN="${NAME}_%04d.png" ;;
+    JPEG) PATTERN="${NAME}_%04d.jpg" ;;
+    *) die "--encode only supports PNG/JPEG frames" ;;
+  esac
+  START=1
+  if [[ "$FRAMES" =~ ^([0-9]+)- ]]; then START="${BASH_REMATCH[1]}"; fi
+  [[ -n "$MP4" ]] || MP4="${NAME}.mp4"
+  case "$CODEC" in
+    h264) VCODEC="h264_nvenc" ;;
+    hevc|h265) VCODEC="hevc_nvenc" ;;
+    av1) VCODEC="av1_nvenc" ;;
+    *) die "unsupported codec: $CODEC" ;;
+  esac
+  echo "[blender-render] encoding $OUTDIR/$PATTERN -> $OUTDIR/$MP4 ($VCODEC)"
+  ffmpeg -y -hide_banner -loglevel warning \
+    -framerate "$FPS" -start_number "$START" -i "$OUTDIR/$PATTERN" \
+    -c:v "$VCODEC" -preset p5 -rc vbr -cq "$CRF" -b:v 0 \
+    -pix_fmt yuv420p -movflags +faststart "$OUTDIR/$MP4"
+  echo "[blender-render] mp4: $OUTDIR/$MP4"
+fi
