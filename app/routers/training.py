@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from app.auth import get_db, require_admin, require_scope
@@ -20,18 +23,77 @@ from app.models import (
     TrainingJobCreateRequest,
     TrainingProbeRecipe,
     TrainingRetrieverRecipe,
+    TrainingScriptOut,
     TrainingTrainRecipe,
 )
 from app.routers.jobs import build_artifact_bundle_response, resolve_job_artifact_file
+from app.security import safe_rmtree_no_follow, safe_resolve_under, sanitize_filename
 from app.training import (
     build_training_metrics_summary_from_output,
     prepare_training_submission,
     read_metrics_events,
     register_training_asset,
+    sha256_file,
+    stage_training_script,
 )
+from app.transfer import archive_kind, is_supported_archive_name
 
 router = APIRouter(prefix="/v1/training", tags=["training"])
 admin_router = APIRouter(prefix="/v1/admin/training", tags=["admin"])
+
+_UPLOAD_CHUNK_BYTES = 256 * 1024
+_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MAX_RESULT_SUMMARY_BYTES = 2 * 1024 * 1024
+
+
+def _default_script_name(raw_filename: str) -> str:
+    base = sanitize_filename(raw_filename, default="script")
+    lower = base.lower()
+    for suffix in (".tar.gz", ".tgz", ".zip", ".py"):
+        if lower.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    candidate = re.sub(r"[^A-Za-z0-9_.-]+", "-", base).strip(".-_")
+    if not candidate or not candidate[0].isalnum():
+        candidate = "script"
+    return candidate[:64]
+
+
+def _validate_script_name(raw: str) -> str:
+    name = raw.strip()
+    if not _SCRIPT_NAME_RE.match(name):
+        raise GatewayError(400, "invalid_request", "name 仅允许字母数字及 _.-，且首字符必须为字母或数字，长度 1..64")
+    return name
+
+
+def _read_json_regular(path: Path, max_bytes: int = _MAX_RESULT_SUMMARY_BYTES) -> Any:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > max_bytes:
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _build_training_result_info(job: JobRecord, work_dir: Path) -> dict[str, Any]:
+    runner = _read_json_regular(work_dir / "runner_result.json")
+    if not isinstance(runner, dict):
+        runner = {}
+    summary = _read_json_regular(work_dir / "output" / "summary.json")
+    return {
+        "status": job.status,
+        "exit_code": runner.get("exit_code", runner.get("returncode")),
+        "returncode": runner.get("returncode"),
+        "guard_reason": runner.get("guard_reason"),
+        "summary": summary,
+    }
+
+
+def _ensure_script_access(script: Any, key: Any) -> None:
+    if script is None or (not key.has_scope("admin") and script.key_id != key.id):
+        raise GatewayError(404, "script_not_found", "训练脚本不存在或无权访问")
 
 
 def require_training_enabled(request: Request) -> Settings:
@@ -67,6 +129,9 @@ def _serialize_training_job(
         "base_model": spec.get("base_model"),
         "dataset": spec.get("dataset"),
         "probe_job_id": spec.get("probe_job_id"),
+        "script_id": spec.get("script_id"),
+        "entrypoint": spec.get("entrypoint"),
+        "script_args": list(spec.get("script_args") or []),
         "lineage": lineage,
         "resume": (
             {
@@ -85,6 +150,7 @@ def _serialize_training_job(
         ),
     }
     if include_progress:
+        training["result"] = _build_training_result_info(job, Path(job.work_dir))
         output_dir = Path(job.work_dir) / "output"
         training["progress"] = build_training_metrics_summary_from_output(output_dir)
     payload["training"] = training
@@ -141,6 +207,16 @@ async def training_capabilities(
             "assoc_train": TrainingTrainRecipe.model_json_schema(),
             "assoc_retriever": TrainingRetrieverRecipe.model_json_schema(),
             "assoc_probe": TrainingProbeRecipe.model_json_schema(),
+            "custom": {
+                "type": "object",
+                "description": "自定义训练任务：请求需提供 kind=custom 与 script_id，recipe 可为任意有限 JSON 对象（<=16 KiB），通过 TRAINING_RECIPE_JSON 环境变量传入。",
+                "required": ["script_id"],
+                "properties": {
+                    "script_id": {"type": "string"},
+                    "script_args": {"type": "array", "items": {"type": "string"}},
+                    "recipe": {"type": "object"},
+                },
+            },
         },
         "base_models": models,
         "datasets": datasets,
@@ -154,7 +230,12 @@ async def training_capabilities(
             "checkpoints": "GET /v1/training/jobs/{job_id}/checkpoints",
             "artifacts": "GET /v1/training/jobs/{job_id}/artifacts",
             "artifacts_zip": "GET /v1/training/jobs/{job_id}/artifacts.zip",
+            "result": "GET /v1/training/jobs/{job_id}/result",
             "cancel": "POST /v1/training/jobs/{job_id}/cancel",
+            "scripts_upload": "POST /v1/training/scripts",
+            "scripts_list": "GET /v1/training/scripts",
+            "script_get": "GET /v1/training/scripts/{script_id}",
+            "script_delete": "DELETE /v1/training/scripts/{script_id}",
         },
     }
 
@@ -174,10 +255,24 @@ async def submit_training_job(
         max_call_seconds=key.max_call_seconds,
         remaining_gpu_seconds=key.remaining_gpu_seconds(),
     )
-    job_prefix = {"assoc_train": "trn", "assoc_retriever": "rtr", "assoc_probe": "prb"}[prepared["kind"]]
+    job_prefix = {"assoc_train": "trn", "assoc_retriever": "rtr", "assoc_probe": "prb", "custom": "cus"}[
+        prepared["kind"]
+    ]
     job_id = f"{job_prefix}_{uuid.uuid4().hex[:16]}"
     work_dir = settings.jobs_dir / job_id / "work"
     params_summary = dict(prepared["params_summary"])
+    if prepared["kind"] == "custom":
+        script_source_dir = prepared.get("script_source_dir")
+        script_record = db.get_training_script(prepared["spec"].get("script_id", ""))
+        if script_source_dir is None or script_record is None:
+            raise GatewayError(409, "script_integrity_error", "训练脚本记录或存储目录缺失")
+        job_root = settings.jobs_dir / job_id
+        try:
+            stage_training_script(Path(script_source_dir), script_record, work_dir / "custom")
+        except Exception:
+            if job_root.exists() or job_root.is_symlink():
+                safe_rmtree_no_follow(job_root, settings.jobs_dir)
+            raise
 
     def _on_created(created_job: JobRecord) -> None:
         db.create_training_job(
@@ -248,6 +343,32 @@ async def get_training_job(
 ) -> dict[str, Any]:
     job = _ensure_training_job_access(db.get_job(job_id), key)
     return _serialize_training_job(job, db, include_progress=True)
+
+
+@router.get("/jobs/{job_id}/result")
+async def get_training_job_result(
+    job_id: str,
+    key: ApiKeyRecord = Depends(require_scope("training")),
+    _settings: Settings = Depends(require_training_enabled),
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    job = _ensure_training_job_access(db.get_job(job_id), key)
+    payload = _serialize_training_job(job, db, include_progress=True)
+    training = payload.get("training", {})
+    result = dict(training.get("result") or {})
+    result.update(
+        {
+            "job_id": job.id,
+            "kind": job.kind,
+            "status": job.status,
+            "error": payload.get("error"),
+            "metrics_summary": training.get("progress"),
+            "artifacts": payload.get("artifacts", []),
+            "checkpoints": training.get("checkpoints", []),
+            "log_tail": _read_training_log(job, 100)["text"],
+        }
+    )
+    return result
 
 
 @router.get("/jobs/{job_id}/metrics")
@@ -341,6 +462,208 @@ async def cancel_training_job(
     job_manager = request.app.state.job_manager
     updated = await job_manager.cancel_job(job_id)
     return _serialize_training_job(updated, db, include_progress=False)
+
+
+@router.post("/scripts", status_code=201, response_model=TrainingScriptOut)
+async def upload_training_script(
+    request: Request,
+    file: UploadFile = File(...),
+    name: str | None = Form(default=None),
+    entrypoint: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    key: ApiKeyRecord = Depends(require_scope("training")),
+    settings: Settings = Depends(require_training_enabled),
+    db: Database = Depends(get_db),
+) -> TrainingScriptOut:
+    raw_filename = file.filename or ""
+    if not raw_filename:
+        await file.close()
+        raise GatewayError(400, "invalid_request", "缺少上传文件名")
+    is_archive = is_supported_archive_name(raw_filename)
+    is_single_py = raw_filename.lower().endswith(".py")
+    if not is_archive and not is_single_py:
+        await file.close()
+        raise GatewayError(400, "invalid_request", "训练脚本必须是 .py 文件或归档 (.zip/.tar.gz/.tgz)")
+    try:
+        safe_source_name = sanitize_filename(raw_filename, default="script.py")
+        script_name = (
+            _validate_script_name(name)
+            if name is not None and name.strip()
+            else _default_script_name(raw_filename)
+        )
+        desc = (description or "").strip()
+        if len(desc) > 512 or any(ord(ch) < 32 and ch not in "\n\t" for ch in desc):
+            raise GatewayError(400, "invalid_request", "description 长度不能超过 512 且不能包含控制字符")
+        scripts_root = settings.resolved_training_scripts_dir
+        scripts_root.mkdir(parents=True, exist_ok=True)
+        script_id = f"scr_{uuid.uuid4().hex[:16]}"
+        root = scripts_root / script_id
+        files_dir = root / "files"
+        files_dir.mkdir(parents=True, exist_ok=False)
+        total_upload = 0
+        try:
+            if is_archive:
+                if not settings.transfer_archive_enabled:
+                    raise GatewayError(400, "archive_disabled", "自动打包压缩功能未启用")
+                kind = archive_kind(raw_filename)
+                suffix = ".zip" if kind == "zip" else ".tar.gz"
+                archive_tmp = root / f"upload{suffix}"
+                with open(archive_tmp, "wb") as out_fh:
+                    while True:
+                        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_upload += len(chunk)
+                        if total_upload > key.max_upload_bytes:
+                            raise GatewayError(
+                                413,
+                                "payload_too_large",
+                                f"上传文件超出大小限制 ({key.max_upload_bytes} bytes)",
+                            )
+                        out_fh.write(chunk)
+                if total_upload == 0:
+                    raise GatewayError(400, "invalid_request", "上传的压缩包不能为空")
+                transfer_service = request.app.state.transfer_service
+                result = await transfer_service.extract_archive(
+                    archive_tmp,
+                    files_dir,
+                    max_bytes=key.max_upload_bytes,
+                    flat=False,
+                    max_files=settings.transfer_archive_max_files,
+                )
+                archive_tmp.unlink(missing_ok=True)
+                if not result.files:
+                    raise GatewayError(400, "invalid_archive", "归档中未包含文件")
+            else:
+                dest = files_dir / safe_source_name
+                with open(dest, "wb") as out_fh:
+                    while True:
+                        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_upload += len(chunk)
+                        if total_upload > key.max_upload_bytes:
+                            raise GatewayError(
+                                413,
+                                "payload_too_large",
+                                f"上传文件超出大小限制 ({key.max_upload_bytes} bytes)",
+                            )
+                        out_fh.write(chunk)
+                if total_upload == 0:
+                    raise GatewayError(400, "invalid_request", "上传的训练脚本不能为空")
+
+            files_meta: dict[str, dict[str, Any]] = {}
+            total_size = 0
+            base = files_dir.resolve()
+            for current_root, dirs, filenames in os.walk(files_dir, followlinks=False):
+                current_path = Path(current_root)
+                for dirname in dirs:
+                    if (current_path / dirname).is_symlink():
+                        raise GatewayError(400, "invalid_archive", "脚本内容不允许包含符号链接")
+                for fname in sorted(filenames):
+                    item_path = current_path / fname
+                    if item_path.is_symlink() or not item_path.is_file():
+                        raise GatewayError(400, "invalid_archive", "脚本内容只能包含普通文件")
+                    rel = item_path.resolve().relative_to(base).as_posix()
+                    size = item_path.stat().st_size
+                    total_size += size
+                    files_meta[rel] = {"size": size, "sha256": sha256_file(item_path)}
+            if not files_meta:
+                raise GatewayError(400, "invalid_archive", "脚本内容为空")
+
+            py_files = sorted(k for k in files_meta if k.lower().endswith(".py"))
+            if entrypoint is not None and entrypoint.strip():
+                try:
+                    ep_path = safe_resolve_under(files_dir, entrypoint.strip())
+                except GatewayError:
+                    raise GatewayError(400, "invalid_request", "entrypoint 路径非法") from None
+                if ep_path.is_symlink() or not ep_path.is_file():
+                    raise GatewayError(400, "invalid_request", "entrypoint 指向的文件不存在")
+                ep_rel = ep_path.resolve().relative_to(base).as_posix()
+                if not ep_rel.lower().endswith(".py"):
+                    raise GatewayError(400, "invalid_request", "entrypoint 必须是 .py 文件")
+            elif is_single_py:
+                ep_rel = safe_source_name
+                if ep_rel not in files_meta:
+                    raise GatewayError(400, "invalid_request", "训练脚本文件不存在")
+            else:
+                if len(py_files) == 1:
+                    ep_rel = py_files[0]
+                elif not py_files:
+                    raise GatewayError(400, "invalid_request", "归档中未找到 .py 文件")
+                else:
+                    preview = ", ".join(py_files[:5])
+                    raise GatewayError(
+                        400,
+                        "invalid_request",
+                        f"归档包含多个 .py 文件，请通过 entrypoint 指定入口（例如: {preview}）",
+                    )
+            ep_info = files_meta[ep_rel]
+            metadata = {"files": files_meta, "archive": is_archive, "source_bytes": total_size}
+            record = db.create_training_script(
+                script_id=script_id,
+                key_id=key.id,
+                name=script_name,
+                description=desc,
+                entrypoint=ep_rel,
+                source_filename=safe_source_name,
+                size_bytes=total_size,
+                upload_bytes=total_upload,
+                sha256=ep_info["sha256"],
+                metadata=metadata,
+            )
+        except Exception:
+            if root.exists() or root.is_symlink():
+                safe_rmtree_no_follow(root, scripts_root)
+            raise
+    finally:
+        await file.close()
+    return record.to_out()
+
+
+@router.get("/scripts")
+async def list_training_scripts(
+    key: ApiKeyRecord = Depends(require_scope("training")),
+    _settings: Settings = Depends(require_training_enabled),
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    items = (
+        db.list_training_scripts()
+        if key.has_scope("admin")
+        else db.list_training_scripts(key_id=key.id)
+    )
+    return {"items": [item.to_out().model_dump() for item in items], "total": len(items)}
+
+
+@router.get("/scripts/{script_id}", response_model=TrainingScriptOut)
+async def get_training_script(
+    script_id: str,
+    key: ApiKeyRecord = Depends(require_scope("training")),
+    _settings: Settings = Depends(require_training_enabled),
+    db: Database = Depends(get_db),
+) -> TrainingScriptOut:
+    script = db.get_training_script(script_id)
+    _ensure_script_access(script, key)
+    assert script is not None
+    return script.to_out()
+
+
+@router.delete("/scripts/{script_id}")
+async def delete_training_script(
+    script_id: str,
+    key: ApiKeyRecord = Depends(require_scope("training")),
+    settings: Settings = Depends(require_training_enabled),
+    db: Database = Depends(get_db),
+) -> dict[str, Any]:
+    script = db.get_training_script(script_id)
+    _ensure_script_access(script, key)
+    assert script is not None
+    scripts_root = settings.resolved_training_scripts_dir
+    root = scripts_root / script.id
+    if root.exists() or root.is_symlink():
+        safe_rmtree_no_follow(root, scripts_root)
+    db.delete_training_script(script.id)
+    return {"deleted": True, "id": script.id}
 
 
 @admin_router.post("/assets", status_code=201, response_model=TrainingAssetOut)

@@ -58,6 +58,10 @@ class FakeTrainingRunner:
                 ),
                 "resume_name": (request.resume_checkpoint.name if request.resume_checkpoint else None),
                 "output_dir": str(request.output_dir),
+                "script_dir": str(request.script_dir) if request.script_dir else None,
+                "entrypoint": request.entrypoint,
+                "script_args": list(request.script_args),
+                "script_sha256": request.script_sha256,
             }
         )
         if self.hang:
@@ -107,6 +111,14 @@ class FakeTrainingRunner:
             (output / "manifest.json").write_text(json.dumps({"epochs": epoch}) + "\n", encoding="utf-8")
             (output / "summary.json").write_text(
                 json.dumps({"status": "ok", "epochs": epoch, "last_checkpoint": filename}) + "\n",
+                encoding="utf-8",
+            )
+        elif request.kind == "custom":
+            (output / "output.txt").write_text(
+                f"custom:{json.dumps(request.recipe, sort_keys=True)}\n", encoding="utf-8"
+            )
+            (output / "summary.json").write_text(
+                json.dumps({"status": "ok", "custom": True, "recipe": request.recipe}) + "\n",
                 encoding="utf-8",
             )
         elif request.kind == "assoc_probe":
@@ -678,3 +690,259 @@ def test_training_asset_same_size_tamper_is_rejected(training_ctx: dict[str, Any
         assert r.json()["error"]["code"] == "asset_integrity_error"
     finally:
         model_file.write_bytes(original)
+
+
+def test_custom_script_upload_and_job_result(training_ctx: dict[str, Any]) -> None:
+    tc: TestClient = training_ctx["tc"]
+    runner: FakeTrainingRunner = training_ctx["runner"]
+    trainer = training_ctx["trainer"]
+    admin = training_ctx["admin"]
+    other = training_ctx["other"]
+    _register_assets(training_ctx)
+
+    script_source = b"print('hello custom training')\n"
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("my_train.py", script_source, "text/x-python")},
+        data={"name": "my-train", "description": "custom training script"},
+    )
+    assert r.status_code == 201, r.text
+    script = r.json()
+    script_id = script["id"]
+    assert script_id.startswith("scr_")
+    assert script["name"] == "my-train"
+    assert script["description"] == "custom training script"
+    assert script["entrypoint"] == "my_train.py"
+    assert script["source_filename"] == "my_train.py"
+    assert script["size_bytes"] == len(script_source)
+    assert script["upload_bytes"] == len(script_source)
+    assert script["sha256"] == hashlib.sha256(script_source).hexdigest()
+    assert script["file_count"] == 1
+    assert script["files"] == ["my_train.py"]
+    assert script["key_id"] == training_ctx["key"].id
+
+    listed = tc.get("/v1/training/scripts", headers=trainer).json()
+    assert listed["total"] == 1 and listed["items"][0]["id"] == script_id
+    assert tc.get("/v1/training/scripts", headers=other).json()["total"] == 0
+    assert tc.get("/v1/training/scripts", headers=admin).json()["total"] == 1
+    assert tc.get(f"/v1/training/scripts/{script_id}", headers=trainer).status_code == 200
+    assert tc.get(f"/v1/training/scripts/{script_id}", headers=other).status_code == 404
+
+    # Multi-file archive requires an explicit entrypoint when there is more than one .py.
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("pkg/main.py", "from util import x\nprint(x)\n")
+        zf.writestr("pkg/util.py", "x = 42\n")
+    archive_bytes = buf.getvalue()
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("bundle.zip", archive_bytes, "application/zip")},
+        data={"name": "bundle"},
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("bundle.zip", archive_bytes, "application/zip")},
+        data={"name": "bundle", "entrypoint": "pkg/main.py"},
+    )
+    assert r.status_code == 201, r.text
+    bundle_script = r.json()
+    assert bundle_script["entrypoint"] == "pkg/main.py"
+    assert bundle_script["file_count"] == 2
+    assert bundle_script["files"] == ["pkg/main.py", "pkg/util.py"]
+
+    # Invalid uploads.
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("note.txt", b"hello", "text/plain")},
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    bad_buf = io.BytesIO()
+    with zipfile.ZipFile(bad_buf, "w") as zf:
+        zf.writestr("../evil.py", "print(1)\n")
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("bad.zip", bad_buf.getvalue(), "application/zip")},
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_archive"
+
+    # Submit and run a custom training job.
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={
+            "kind": "custom",
+            "script_id": script_id,
+            "script_args": ["--lr", "0.1"],
+            "recipe": {"lr": 0.1, "name": "exp"},
+            "base_model": "qwen3-test",
+            "dataset": "assoc-test",
+            "timeout_seconds": 30,
+        },
+    )
+    assert r.status_code == 202, r.text
+    submitted = r.json()
+    job_id = submitted["id"]
+    assert job_id.startswith("cus_")
+    assert submitted["kind"] == "custom"
+    assert submitted["params_summary"]["script_id"] == script_id
+    assert submitted["params_summary"]["entrypoint"] == "my_train.py"
+    assert submitted["params_summary"]["script_args"] == ["--lr", "0.1"]
+
+    job = _wait_terminal(tc, trainer, job_id)
+    assert job["status"] == "succeeded", job
+    training = job["training"]
+    assert training["kind"] == "custom"
+    assert training["script_id"] == script_id
+    assert training["entrypoint"] == "my_train.py"
+    assert training["script_args"] == ["--lr", "0.1"]
+    assert training["recipe"] == {"lr": 0.1, "name": "exp"}
+    assert training["base_model"] == "qwen3-test"
+    assert training["dataset"] == "assoc-test"
+    assert training["result"]["status"] == "succeeded"
+    assert training["result"]["exit_code"] == 0
+    assert training["result"]["summary"]["custom"] is True
+    call = runner.calls[-1]
+    assert call["kind"] == "custom"
+    assert call["entrypoint"] == "my_train.py"
+    assert call["script_args"] == ["--lr", "0.1"]
+    assert call["script_sha256"] == script["sha256"]
+    assert Path(call["script_dir"]).name == "custom"
+    assert (Path(call["script_dir"]) / "my_train.py").is_file()
+    assert Path(call["model_dir"]).name == "qwen3-test"
+    assert Path(call["data_dir"]).name == "assoc-test"
+    assert "output.txt" in {a["name"] for a in job["artifacts"]}
+
+    result = tc.get(f"/v1/training/jobs/{job_id}/result", headers=trainer).json()
+    assert result["status"] == "succeeded"
+    assert result["exit_code"] == 0
+    assert result["summary"]["custom"] is True
+    assert result["error"] is None
+    assert "custom" in result["log_tail"]
+    assert "output.txt" in {a["name"] for a in result["artifacts"]}
+    assert tc.get(f"/v1/training/jobs/{job_id}/result", headers=other).status_code == 403
+
+    # Snapshot survives deleting the uploaded script.
+    snapshot_path = Path(call["script_dir"]) / "my_train.py"
+    assert snapshot_path.is_file()
+    r = tc.delete(f"/v1/training/scripts/{script_id}", headers=trainer)
+    assert r.status_code == 200 and r.json()["deleted"] is True
+    assert snapshot_path.is_file()
+    assert tc.get(f"/v1/training/scripts/{script_id}", headers=trainer).status_code == 404
+
+    # Custom request validation.
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": "scr_missing"},
+    )
+    assert r.status_code == 404 and r.json()["error"]["code"] == "script_not_found"
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": bundle_script["id"], "resume_checkpoint_id": "tckpt_x"},
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": bundle_script["id"], "probe_job_id": "prb_x"},
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": bundle_script["id"], "recipe": {"blob": "x" * 20000}},
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_recipe"
+    r = tc.post("/v1/training/jobs", headers=trainer, json={**_train_body(), "script_id": bundle_script["id"]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=other,
+        json={"kind": "custom", "script_id": bundle_script["id"]},
+    )
+    assert r.status_code == 404 and r.json()["error"]["code"] == "script_not_found"
+
+    # Tampered script file is detected at submit time.
+    bundle_dir = training_ctx["cfg"].resolved_training_scripts_dir / bundle_script["id"] / "files"
+    (bundle_dir / "pkg" / "main.py").write_bytes(b"tampered\n")
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": bundle_script["id"]},
+    )
+    assert r.status_code == 409 and r.json()["error"]["code"] == "script_integrity_error"
+
+
+def test_custom_script_uppercase_py_extension(training_ctx: dict[str, Any]) -> None:
+    tc: TestClient = training_ctx["tc"]
+    trainer = training_ctx["trainer"]
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("TRAIN.PY", b"print('upper')\n", "text/x-python")},
+    )
+    assert r.status_code == 201, r.text
+    script = r.json()
+    assert script["entrypoint"] == "TRAIN.PY"
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": script["id"]},
+    )
+    assert r.status_code == 202, r.text
+    job = _wait_terminal(tc, trainer, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    listed = tc.get("/v1/training/jobs", headers=trainer).json()
+    assert "result" not in listed["items"][0]["training"]
+
+
+def test_custom_training_docker_command(training_ctx: dict[str, Any]) -> None:
+    cfg = replace(
+        training_ctx["cfg"],
+        training_image="registry.example/assoc-train:locked",
+        training_gpus="device=0",
+    )
+    script_dir = cfg.data_dir / "script_snapshot"
+    req = TrainingRunRequest(
+        job_id="cus_docker",
+        kind="custom",
+        work_dir=cfg.data_dir / "work",
+        output_dir=cfg.data_dir / "work" / "output",
+        state_dir=cfg.data_dir / "work" / "state",
+        project_dir=cfg.resolved_training_project_dir,
+        model_dir=cfg.resolved_training_models_dir / "qwen3-test",
+        data_dir=None,
+        probe_dir=None,
+        resume_checkpoint=None,
+        recipe={"lr": 0.1},
+        device="cuda",
+        runtime_profile="test-cuda-v1",
+        script_dir=script_dir,
+        entrypoint="pkg/main.py",
+        script_args=("--steps", "5"),
+        script_sha256="abc",
+    )
+    argv = build_training_cli_args(req)
+    assert argv == ["pkg/main.py", "--steps", "5"]
+    cmd = DockerTrainingRunner(cfg).build_docker_command(req)
+    assert cmd[cmd.index("-w") + 1] == "/training/custom"
+    assert "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
+    mounts = [cmd[i + 1] for i, item in enumerate(cmd) if item == "-v"]
+    assert any(m.endswith(":/training/custom:ro") for m in mounts)
+    assert any(m.endswith(":/training/project:ro") for m in mounts)
+    assert "PYTHONPATH=/training/custom:/training/project/src" in cmd
+    assert "TRAINING_KIND=custom" in cmd
+    assert "TRAINING_OUTPUT_DIR=/training/output" in cmd
+    assert "TRAINING_MODEL_DIR=/training/model" in cmd
+    assert 'TRAINING_RECIPE_JSON={"lr":0.1}' in cmd
+    assert cmd[-len(argv) - 2:] == ["python", "-u", *argv]

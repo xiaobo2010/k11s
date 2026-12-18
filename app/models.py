@@ -11,7 +11,7 @@ ALLOWED_SCOPES = ("admin", "blender", "comfyui", "ollama", "containers", "traini
 ScopeLiteral = Literal["admin", "blender", "comfyui", "ollama", "containers", "training"]
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "canceled", "timed_out")
 TERMINAL_JOB_STATUSES = {"succeeded", "failed", "canceled", "timed_out"}
-TRAINING_JOB_KINDS = ("assoc_train", "assoc_retriever", "assoc_probe")
+TRAINING_JOB_KINDS = ("assoc_train", "assoc_retriever", "assoc_probe", "custom")
 
 CONTAINER_GPU_MODES = ("none", "exclusive", "shared")
 CONTAINER_PROFILES = ("test", "production")
@@ -309,7 +309,7 @@ class JobErrorOut(BaseModel):
 class JobOut(BaseModel):
     id: str
     key_id: str
-    kind: Literal["blender", "comfyui", "assoc_train", "assoc_retriever", "assoc_probe"]
+    kind: Literal["blender", "comfyui", "assoc_train", "assoc_retriever", "assoc_probe", "custom"]
     status: Literal["queued", "running", "succeeded", "failed", "canceled", "timed_out"]
     created_at: str
     started_at: str | None
@@ -992,14 +992,45 @@ class TrainingProbeRecipe(BaseModel):
         return list(self.strides) if self.strides is not None else [3]
 
 
+class TrainingScriptOut(BaseModel):
+    id: str
+    key_id: str
+    name: str
+    description: str
+    entrypoint: str
+    source_filename: str
+    size_bytes: int
+    upload_bytes: int
+    sha256: str
+    file_count: int
+    files: list[str]
+    created_at: str
+
+
 class TrainingJobCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["assoc_train", "assoc_retriever", "assoc_probe"]
+    kind: Literal["assoc_train", "assoc_retriever", "assoc_probe", "custom"]
     base_model: str | None = Field(default=None, min_length=1, max_length=64)
     dataset: str | None = Field(default=None, min_length=1, max_length=64)
     probe_job_id: str | None = Field(default=None, min_length=1, max_length=128)
+    script_id: str | None = Field(default=None, min_length=1, max_length=128)
+    script_args: list[str] = Field(default_factory=list, max_length=64)
     recipe: dict[str, Any] = Field(default_factory=dict)
     resume_checkpoint_id: str | None = Field(default=None, min_length=1, max_length=128)
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
     runtime: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("script_args")
+    @classmethod
+    def _validate_script_args(cls, v: list[str]) -> list[str]:
+        total = 0
+        for arg in v:
+            if not isinstance(arg, str) or len(arg) > 1024:
+                raise ValueError("script_args 每项必须是长度不超过 1024 的字符串")
+            if "\x00" in arg:
+                raise ValueError("script_args 不能包含 NUL 字符")
+            total += len(arg)
+        if total > 16384:
+            raise ValueError("script_args 总长度不能超过 16384 字符")
+        return v

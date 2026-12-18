@@ -30,7 +30,7 @@ from app.transfer import TransferService
 class BodySizeLimitMiddleware:
     """Limit JSON/proxy request bodies while leaving multipart uploads and Ollama to their own handlers."""
 
-    _SKIP_EXACT = {"/v1/blender/jobs", "/v1/comfyui/jobs"}
+    _SKIP_EXACT = {"/v1/blender/jobs", "/v1/comfyui/jobs", "/v1/training/scripts"}
     _SKIP_PREFIXES = ("/v1/ollama", "/v1/llama-assoc")
 
     def __init__(

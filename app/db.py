@@ -26,6 +26,7 @@ from app.models import (
     MeResponse,
     SsoUserOut,
     TrainingAssetOut,
+    TrainingScriptOut,
 )
 
 _UNSET: Any = object()
@@ -425,6 +426,38 @@ class TrainingAssetRecord:
 
 
 @dataclass
+class TrainingScriptRecord:
+    id: str
+    key_id: str
+    name: str
+    description: str
+    entrypoint: str
+    source_filename: str
+    size_bytes: int
+    upload_bytes: int
+    sha256: str
+    metadata: dict[str, Any]
+    created_at: str
+
+    def to_out(self) -> TrainingScriptOut:
+        files = self.metadata.get("files", {})
+        return TrainingScriptOut(
+            id=self.id,
+            key_id=self.key_id,
+            name=self.name,
+            description=self.description,
+            entrypoint=self.entrypoint,
+            source_filename=self.source_filename,
+            size_bytes=self.size_bytes,
+            upload_bytes=self.upload_bytes,
+            sha256=self.sha256,
+            file_count=len(files) if isinstance(files, dict) else 0,
+            files=sorted(files.keys()) if isinstance(files, dict) else [],
+            created_at=self.created_at,
+        )
+
+
+@dataclass
 class TrainingCheckpointRecord:
     id: str
     job_id: str
@@ -761,6 +794,22 @@ class Database:
                     );
                     CREATE INDEX IF NOT EXISTS idx_training_checkpoints_job
                         ON training_checkpoints(job_id, id);
+
+                    CREATE TABLE IF NOT EXISTS training_scripts (
+                        id TEXT PRIMARY KEY,
+                        key_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        entrypoint TEXT NOT NULL,
+                        source_filename TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL DEFAULT 0,
+                        upload_bytes INTEGER NOT NULL DEFAULT 0,
+                        sha256 TEXT NOT NULL DEFAULT '',
+                        metadata_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_training_scripts_key
+                        ON training_scripts(key_id, created_at DESC);
                     """
                 )
                 cols = {row["name"] for row in conn.execute("PRAGMA table_info(api_keys)").fetchall()}
@@ -1314,7 +1363,7 @@ class Database:
                 """
                 SELECT * FROM jobs
                 WHERE status IN ('succeeded', 'failed', 'canceled', 'timed_out')
-                  AND kind NOT IN ('assoc_train', 'assoc_retriever', 'assoc_probe')
+                  AND kind NOT IN ('assoc_train', 'assoc_retriever', 'assoc_probe', 'custom')
                   AND COALESCE(finished_at, created_at) < ?
                 """,
                 (cutoff_iso,),
@@ -1328,7 +1377,7 @@ class Database:
                 """
                 SELECT * FROM jobs
                 WHERE status IN ('succeeded', 'failed', 'canceled', 'timed_out')
-                  AND kind NOT IN ('assoc_train', 'assoc_retriever', 'assoc_probe')
+                  AND kind NOT IN ('assoc_train', 'assoc_retriever', 'assoc_probe', 'custom')
                   AND artifacts != '[]'
                   AND artifacts_cleaned_at IS NULL
                   AND COALESCE(finished_at, created_at) < ?
@@ -2194,6 +2243,92 @@ class Database:
             name=row["name"],
             path=row["path"],
             size_bytes=row["size_bytes"],
+            sha256=row["sha256"],
+            metadata=json.loads(row["metadata_json"]),
+            created_at=row["created_at"],
+        )
+
+    def create_training_script(
+        self,
+        *,
+        script_id: str,
+        key_id: str,
+        name: str,
+        description: str,
+        entrypoint: str,
+        source_filename: str,
+        size_bytes: int,
+        upload_bytes: int,
+        sha256: str,
+        metadata: dict[str, Any],
+    ) -> TrainingScriptRecord:
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO training_scripts (
+                        id, key_id, name, description, entrypoint, source_filename,
+                        size_bytes, upload_bytes, sha256, metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        script_id,
+                        key_id,
+                        name,
+                        description,
+                        entrypoint,
+                        source_filename,
+                        int(size_bytes),
+                        int(upload_bytes),
+                        sha256,
+                        json.dumps(metadata, ensure_ascii=False),
+                        now,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM training_scripts WHERE id = ?", (script_id,)).fetchone()
+            assert row is not None
+            return self._row_to_training_script(row)
+
+    def get_training_script(self, script_id: str) -> TrainingScriptRecord | None:
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute("SELECT * FROM training_scripts WHERE id = ?", (script_id,)).fetchone()
+            return self._row_to_training_script(row) if row else None
+
+    def list_training_scripts(self, *, key_id: str | None = None) -> list[TrainingScriptRecord]:
+        with self._lock:
+            conn = self._get_conn()
+            if key_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM training_scripts ORDER BY created_at DESC, id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM training_scripts WHERE key_id = ? ORDER BY created_at DESC, id ASC",
+                    (key_id,),
+                ).fetchall()
+            return [self._row_to_training_script(row) for row in rows]
+
+    def delete_training_script(self, script_id: str) -> bool:
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                cur = conn.execute("DELETE FROM training_scripts WHERE id = ?", (script_id,))
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_training_script(row: sqlite3.Row) -> TrainingScriptRecord:
+        return TrainingScriptRecord(
+            id=row["id"],
+            key_id=row["key_id"],
+            name=row["name"],
+            description=row["description"],
+            entrypoint=row["entrypoint"],
+            source_filename=row["source_filename"],
+            size_bytes=row["size_bytes"],
+            upload_bytes=row["upload_bytes"],
             sha256=row["sha256"],
             metadata=json.loads(row["metadata_json"]),
             created_at=row["created_at"],

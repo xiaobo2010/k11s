@@ -180,6 +180,37 @@ curl -sS https://gpu.example.com/v1/training/jobs \
 | 409 | `asset_integrity_error` | 已登记资产文件缺失或大小/manifest 变化 |
 | 409 | `conflict` | 对终态作业取消 |
 
+## 自定义训练脚本（kind=custom）
+
+除内置 `assoc_train` / `assoc_retriever` / `assoc_probe` 外，现在支持上传自定义 Python 训练脚本并以 `kind="custom"` 提交任务：
+
+```text
+POST   /v1/training/scripts          # multipart/form-data：file（.py 或 .zip/.tar.gz/.tgz）、可选 name/entrypoint/description
+GET    /v1/training/scripts          # 列出当前 Key 上传的脚本（admin 可见全部）
+GET    /v1/training/scripts/{id}     # 查看脚本信息与文件清单
+DELETE /v1/training/scripts/{id}     # 删除脚本及其托管文件
+GET    /v1/training/jobs/{job_id}/result  # 聚合返回状态、exit_code、summary、metrics、artifacts、log_tail
+```
+
+- 都需要 `training` scope；上传受 Key 的 `max_upload_bytes` 限制，归档沿用安全解包（拒绝路径穿越/符号链接/加密包，文件数受 `TRANSFER_ARCHIVE_MAX_FILES` 约束）。
+- 单个 `.py` 默认以文件本身为入口；归档包含多个 `.py` 时必须通过表单字段 `entrypoint`（相对路径，如 `pkg/main.py`）指定入口。上传后服务端保存文件清单与 SHA-256，提交任务时会重新校验并快照到该作业目录。
+- 提交自定义任务的请求示例：
+
+```json
+{
+  "kind": "custom",
+  "script_id": "scr_xxxxxxxxxxxxxxxx",
+  "script_args": ["--steps", "50", "--lr", "0.001"],
+  "recipe": {"seed": 1234},
+  "base_model": "qwen3-0.6b",
+  "dataset": "assoc-skip-routing-v1",
+  "timeout_seconds": 1800
+}
+```
+
+- 运行方式：脚本快照只读挂载到容器 `/training/custom`（工作目录），同时保留 `/training/project:ro`；`python -u <entrypoint> <script_args...>` 执行。`base_model`/`dataset` 可选，若提供则分别只读挂载到 `/training/model`、`/training/data`。环境变量提供 `TRAINING_KIND=custom`、`TRAINING_OUTPUT_DIR=/training/output`、`TRAINING_RECIPE_JSON=<recipe 的紧凑 JSON>`，以及可选 `TRAINING_MODEL_DIR`、`TRAINING_DATA_DIR`。`recipe` 必须是有限 JSON 对象且序列化不超过 16 KiB。`custom` 不支持 `probe_job_id` 与 `resume_checkpoint_id`。
+- 结果返回：脚本把产物写到 `/training/output`；正常退出（exit code 0）即任务 `succeeded`，`summary.json` 可选。`GET /v1/training/jobs/{job_id}` 的 `training.result` 以及独立的 `/result` 接口会返回 `exit_code`、`returncode`、`guard_reason`、解析后的 `summary.json`、进度摘要、产物/checkpoint 列表与日志尾部；产物下载、日志、取消等接口与内置作业一致。任务失败时仍保留日志与已写出的 `output` 产物。
+
 ## 当前能力边界
 
 - 训练产出是项目内部 PyTorch checkpoint（`checkpoint-*.pt`），包含 router/FiLM（或 tiny 主干）与优化器/随机状态；不是可直接部署到 Ollama/llama.cpp 的 GGUF 或标准 HF 权重。
