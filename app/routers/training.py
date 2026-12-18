@@ -132,7 +132,6 @@ def _serialize_training_job(
         "script_id": spec.get("script_id"),
         "entrypoint": spec.get("entrypoint"),
         "script_args": list(spec.get("script_args") or []),
-        "result": _build_training_result_info(job, Path(job.work_dir)),
         "lineage": lineage,
         "resume": (
             {
@@ -151,6 +150,7 @@ def _serialize_training_job(
         ),
     }
     if include_progress:
+        training["result"] = _build_training_result_info(job, Path(job.work_dir))
         output_dir = Path(job.work_dir) / "output"
         training["progress"] = build_training_metrics_summary_from_output(output_dir)
     payload["training"] = training

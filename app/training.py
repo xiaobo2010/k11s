@@ -341,7 +341,7 @@ def resolve_training_script(
         raise GatewayError(409, "script_integrity_error", "训练脚本元数据损坏")
     if script.entrypoint not in files_meta:
         raise GatewayError(409, "script_integrity_error", "训练脚本入口不在脚本文件清单中")
-    if not script.entrypoint.endswith(".py"):
+    if not script.entrypoint.lower().endswith(".py"):
         raise GatewayError(409, "script_integrity_error", "训练脚本入口必须是 .py 文件")
     for rel, info in files_meta.items():
         if not isinstance(rel, str) or not isinstance(info, dict):

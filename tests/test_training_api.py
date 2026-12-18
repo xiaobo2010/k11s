@@ -883,6 +883,29 @@ def test_custom_script_upload_and_job_result(training_ctx: dict[str, Any]) -> No
     assert r.status_code == 409 and r.json()["error"]["code"] == "script_integrity_error"
 
 
+def test_custom_script_uppercase_py_extension(training_ctx: dict[str, Any]) -> None:
+    tc: TestClient = training_ctx["tc"]
+    trainer = training_ctx["trainer"]
+    r = tc.post(
+        "/v1/training/scripts",
+        headers=trainer,
+        files={"file": ("TRAIN.PY", b"print('upper')\n", "text/x-python")},
+    )
+    assert r.status_code == 201, r.text
+    script = r.json()
+    assert script["entrypoint"] == "TRAIN.PY"
+    r = tc.post(
+        "/v1/training/jobs",
+        headers=trainer,
+        json={"kind": "custom", "script_id": script["id"]},
+    )
+    assert r.status_code == 202, r.text
+    job = _wait_terminal(tc, trainer, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    listed = tc.get("/v1/training/jobs", headers=trainer).json()
+    assert "result" not in listed["items"][0]["training"]
+
+
 def test_custom_training_docker_command(training_ctx: dict[str, Any]) -> None:
     cfg = replace(
         training_ctx["cfg"],
