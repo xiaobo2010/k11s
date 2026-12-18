@@ -499,8 +499,8 @@ curl -fsS http://127.0.0.1:8787/healthz
 
 - 详细说明与请求示例见 [docs/TRAINING_API.md](docs/TRAINING_API.md)。
 - Bearer 路由（需 `training` scope，`admin` 自动具备）：`POST /v1/training/jobs`、`GET /v1/training/capabilities`、`GET /v1/training/jobs`、`GET /v1/training/jobs/{id}`、`GET /v1/training/jobs/{id}/metrics|logs|checkpoints|artifacts|artifacts.zip|artifacts/{name}`、`POST /v1/training/jobs/{id}/cancel`；管理员路由：`POST/GET /v1/admin/training/assets`、`GET /v1/admin/training/jobs`。Bearer 直通白名单请加入 `/v1/training/*` 与 `/v1/admin/training/*`。
-- 作业类型：`assoc_train`（`scripts/train.py`）、`assoc_retriever`（`scripts/train_retriever.py`）、`assoc_probe`（`scripts/probe.py`）。提交只接收 recipe 与已登记模型/数据集/探针作业 ID，不接收本地路径或 CLI 参数；服务端按脚本规则校验参数组合、模型/数据集/探针哈希，复用现有单 GPU FIFO 租约、超时/取消与 GPU 秒计费，并在固定镜像内以 `--network none`、非 root、只读输入挂载和输出大小上限隔离运行。
-- 恢复训练：`assoc_train`/`assoc_retriever` 支持 `resume_checkpoint_id`，服务端校验 checkpoint 来源/哈希/任务类型、settings（含 runtime profile、模型/数据/探针哈希与超参）完全一致且目标 `steps`/`epochs` 严格大于 checkpoint 记录，新作业使用新空输出目录并记录 lineage；不提供任意 `.pt` 上传、不覆盖旧 checkpoint。
+- 作业类型：`assoc_train`（`scripts/train.py`）、`assoc_retriever`（`scripts/train_retriever.py`）、`assoc_probe`（`scripts/probe.py`）以及自定义 `custom`（上传脚本后通过 `script_id` 提交，见 `docs/TRAINING_API.md`）。自定义脚本通过 `POST /v1/training/scripts` 上传 `.py` 或归档，支持 `GET/DELETE /v1/training/scripts*` 管理；提交只接收 recipe/脚本参数与已登记模型/数据集/探针作业 ID，不接收本地路径或 CLI 参数；服务端校验脚本/资产哈希，复用现有单 GPU FIFO 租约、超时/取消与 GPU 秒计费，并在固定镜像内以 `--network none`、非 root、只读输入挂载和输出大小上限隔离运行。
+- 恢复训练：`assoc_train`/`assoc_retriever` 支持 `resume_checkpoint_id`，服务端校验 checkpoint 来源/哈希/任务类型、settings（含 runtime profile、模型/数据/探针哈希与超参）完全一致且目标 `steps`/`epochs` 严格大于 checkpoint 记录，新作业使用新空输出目录并记录 lineage；不提供任意 `.pt` 上传、不覆盖旧 checkpoint。`GET /v1/training/jobs/{job_id}/result` 聚合返回 `exit_code`、`summary.json`、metrics、artifacts 与日志尾部。
 - 训练产物（manifest、metrics.jsonl、summary.json、checkpoint-*.pt）通过作业 artifacts 下载并受现有 https 鉴权约束；训练作业不参与 7 天任务清理与 24 小时渲染产物清理。训练产出是项目内部 PyTorch checkpoint，不是可直接部署的 GGUF/HF 权重；Qwen3 主干续训仍不在当前脚本能力内。
 
 ### 容器托管 Host API 与规划文档

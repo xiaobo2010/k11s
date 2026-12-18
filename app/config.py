@@ -233,6 +233,10 @@ class Settings:
         return self.training_datasets_dir or (self.resolved_training_dir / "datasets")
 
     @property
+    def resolved_training_scripts_dir(self) -> Path:
+        return self.resolved_training_dir / "scripts"
+
+    @property
     def effective_training_user(self) -> str:
         if self.training_run_user:
             return self.training_run_user

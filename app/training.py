@@ -9,7 +9,7 @@ from typing import Any, Iterator
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.db import ApiKeyRecord, Database, JobRecord, TrainingAssetRecord, TrainingCheckpointRecord
+from app.db import ApiKeyRecord, Database, JobRecord, TrainingAssetRecord, TrainingCheckpointRecord, TrainingScriptRecord
 from app.errors import GatewayError
 from app.models import (
     TRAINING_JOB_KINDS,
@@ -304,6 +304,92 @@ def parse_recipe(kind: str, raw_recipe: dict[str, Any] | None) -> Any:
         ) from None
 
 
+MAX_CUSTOM_RECIPE_BYTES = 16 * 1024
+
+
+def _validate_custom_recipe(raw_recipe: dict[str, Any] | None) -> dict[str, Any]:
+    if raw_recipe is None:
+        return {}
+    if not isinstance(raw_recipe, dict):
+        raise GatewayError(400, "invalid_recipe", "recipe 必须是 JSON 对象")
+    try:
+        encoded = json.dumps(raw_recipe, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        raise GatewayError(400, "invalid_recipe", "recipe 必须是可序列化的有限 JSON 对象") from None
+    if len(encoded.encode("utf-8")) > MAX_CUSTOM_RECIPE_BYTES:
+        raise GatewayError(400, "invalid_recipe", f"自定义 recipe 序列化后不能超过 {MAX_CUSTOM_RECIPE_BYTES} 字节")
+    return json.loads(encoded)
+
+
+def resolve_training_script(
+    settings: Settings,
+    db: Database,
+    key: ApiKeyRecord,
+    script_id: str | None,
+) -> tuple[TrainingScriptRecord, Path]:
+    if not script_id:
+        raise GatewayError(400, "invalid_request", "自定义训练任务缺少 script_id")
+    script = db.get_training_script(script_id)
+    if script is None or (not key.has_scope("admin") and script.key_id != key.id):
+        raise GatewayError(404, "script_not_found", "训练脚本不存在或无权访问")
+    scripts_root = settings.resolved_training_scripts_dir.resolve()
+    script_root = scripts_root / script.id / "files"
+    if script_root.is_symlink() or not script_root.is_dir() or not script_root.resolve().is_relative_to(scripts_root):
+        raise GatewayError(409, "script_integrity_error", "训练脚本存储目录缺失或路径非法")
+    files_meta = script.metadata.get("files")
+    if not isinstance(files_meta, dict) or not files_meta:
+        raise GatewayError(409, "script_integrity_error", "训练脚本元数据损坏")
+    if script.entrypoint not in files_meta:
+        raise GatewayError(409, "script_integrity_error", "训练脚本入口不在脚本文件清单中")
+    if not script.entrypoint.endswith(".py"):
+        raise GatewayError(409, "script_integrity_error", "训练脚本入口必须是 .py 文件")
+    for rel, info in files_meta.items():
+        if not isinstance(rel, str) or not isinstance(info, dict):
+            raise GatewayError(409, "script_integrity_error", "训练脚本元数据包含非法条目")
+        try:
+            file_path = safe_resolve_under(script_root, rel)
+        except GatewayError:
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件路径非法: {rel}") from None
+        if file_path.is_symlink() or not file_path.is_file():
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件缺失: {rel}")
+        if file_path.stat().st_size != info.get("size"):
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件大小不一致: {rel}")
+        expected = info.get("sha256")
+        if not isinstance(expected, str) or not _SHA256_RE.match(expected.lower()):
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件缺少哈希: {rel}")
+        if sha256_file(file_path) != expected.lower():
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件哈希不一致: {rel}")
+    return script, script_root
+
+
+def stage_training_script(script_root: Path, script: TrainingScriptRecord, dest_dir: Path) -> None:
+    """Copy verified script files from managed storage into a per-job snapshot directory."""
+    files_meta = script.metadata.get("files")
+    if not isinstance(files_meta, dict) or not files_meta:
+        raise GatewayError(409, "script_integrity_error", "训练脚本元数据损坏")
+    if dest_dir.is_symlink():
+        raise GatewayError(403, "forbidden", "拒绝写入符号链接目录")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    for rel, info in files_meta.items():
+        if not isinstance(rel, str) or not isinstance(info, dict):
+            raise GatewayError(409, "script_integrity_error", "训练脚本元数据包含非法条目")
+        src_path = safe_resolve_under(script_root, rel)
+        if src_path.is_symlink() or not src_path.is_file():
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件缺失: {rel}")
+        expected = info.get("sha256")
+        if not isinstance(expected, str) or sha256_file(src_path) != expected.lower():
+            raise GatewayError(409, "script_integrity_error", f"训练脚本文件哈希不一致: {rel}")
+        dest_path = safe_resolve_under(dest_root, rel)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with src_path.open("rb") as src_fh, dest_path.open("wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+
+
 def validate_probe_job_output(settings: Settings, job: JobRecord) -> dict[str, Any]:
     output_dir = Path(job.work_dir) / "output"
     if output_dir.is_symlink() or not output_dir.is_dir():
@@ -448,14 +534,22 @@ def prepare_training_submission(
             f"timeout_seconds 不能超过训练上限 {settings.training_max_runtime_seconds}",
         )
     requested_timeout = body.timeout_seconds or settings.training_max_runtime_seconds
-    recipe = parse_recipe(kind, body.recipe)
-    recipe_dict = recipe.model_dump()
+    if kind != "custom" and (body.script_id or body.script_args):
+        raise GatewayError(400, "invalid_request", "仅 custom 训练任务支持 script_id/script_args")
+    if kind == "custom":
+        recipe_dict = _validate_custom_recipe(body.recipe)
+        recipe = None
+    else:
+        recipe = parse_recipe(kind, body.recipe)
+        recipe_dict = recipe.model_dump()
 
     dataset_asset: TrainingAssetRecord | None = None
     dataset_path: Path | None = None
     model_asset: TrainingAssetRecord | None = None
     model_path: Path | None = None
     probe_info: dict[str, Any] | None = None
+    script_record: TrainingScriptRecord | None = None
+    script_source_dir: Path | None = None
 
     if kind in ("assoc_train", "assoc_probe"):
         dataset_asset, dataset_path = resolve_training_asset_path(
@@ -571,6 +665,63 @@ def prepare_training_submission(
         public_base_model = model_name
         public_dataset = body.dataset
         public_probe_job_id = None
+    elif kind == "custom":
+        if body.probe_job_id:
+            raise GatewayError(400, "invalid_request", "custom 训练任务不支持 probe_job_id")
+        if body.resume_checkpoint_id:
+            raise GatewayError(400, "invalid_request", "custom 训练任务不支持从 checkpoint 恢复")
+        script_record, script_source_dir = resolve_training_script(settings, db, key, body.script_id)
+        model_name = None
+        if body.base_model:
+            model_asset, model_path = resolve_training_asset_path(
+                settings,
+                db,
+                "model",
+                body.base_model,
+                missing_code="base_model_not_found",
+                field_name="base_model",
+            )
+            model_name = body.base_model
+        if body.dataset:
+            dataset_asset, dataset_path = resolve_training_asset_path(
+                settings,
+                db,
+                "dataset",
+                body.dataset,
+                missing_code="dataset_not_found",
+                field_name="dataset",
+            )
+        equality_settings = {
+            "kind": "custom",
+            "script_id": script_record.id,
+            "entrypoint": script_record.entrypoint,
+            "script_sha256": script_record.sha256,
+            "script_args": list(body.script_args),
+            "recipe": recipe_dict,
+            "base_model": model_name,
+            "base_hash": model_asset.metadata["base_hash"] if model_asset else None,  # type: ignore[union-attr]
+            "data_hash": dataset_asset.metadata["manifest_sha256"] if dataset_asset else None,  # type: ignore[union-attr]
+            "device": settings.training_device,
+            "runtime_profile": settings.training_runtime_profile,
+        }
+        internal_resume = None
+        lineage = {}
+        public_resume = {}
+        spec = {
+            "kind": kind,
+            "recipe": recipe_dict,
+            "base_model": model_name,
+            "dataset": body.dataset,
+            "script_id": script_record.id,
+            "entrypoint": script_record.entrypoint,
+            "script_sha256": script_record.sha256,
+            "script_args": list(body.script_args),
+            "resume": None,
+            "device": settings.training_device,
+        }
+        public_base_model = model_name
+        public_dataset = body.dataset
+        public_probe_job_id = None
     elif kind == "assoc_retriever":
         if body.base_model or body.dataset:
             raise GatewayError(400, "invalid_request", "assoc_retriever 不接受 base_model/dataset，请使用 probe_job_id")
@@ -618,7 +769,7 @@ def prepare_training_submission(
         public_base_model = None
         public_dataset = None
         public_probe_job_id = body.probe_job_id
-    else:
+    elif kind == "assoc_probe":
         assert recipe.tiny is not None
         if body.probe_job_id:
             raise GatewayError(400, "invalid_request", "assoc_probe 不支持 probe_job_id")
@@ -677,6 +828,11 @@ def prepare_training_submission(
         "lineage": lineage,
         "timeout_seconds": requested_timeout,
     }
+    if kind == "custom" and script_record is not None:
+        params_summary["script_id"] = script_record.id
+        params_summary["script_name"] = script_record.name
+        params_summary["entrypoint"] = script_record.entrypoint
+        params_summary["script_args"] = list(body.script_args)
     return {
         "kind": kind,
         "runtime": runtime,
@@ -686,6 +842,7 @@ def prepare_training_submission(
         "public_resume": public_resume,
         "params_summary": params_summary,
         "requested_timeout": requested_timeout,
+        "script_source_dir": script_source_dir,
     }
 
 

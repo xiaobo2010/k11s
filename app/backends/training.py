@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -46,6 +46,10 @@ class TrainingRunRequest:
     recipe: dict[str, Any]
     device: str
     runtime_profile: str
+    script_dir: Path | None = None
+    entrypoint: str | None = None
+    script_args: tuple[str, ...] = ()
+    script_sha256: str | None = None
 
 
 class TrainingRunner(Protocol):
@@ -78,6 +82,13 @@ def build_training_cli_args(
     recipe = request.recipe
     device = request.device
     argv: list[str] = []
+
+    if kind == "custom":
+        if not request.entrypoint:
+            raise ValueError("custom training requires entrypoint")
+        argv.append(request.entrypoint)
+        argv.extend(str(arg) for arg in request.script_args)
+        return argv
 
     if kind == "assoc_train":
         argv.extend(["scripts/train.py", "--device", device, "--output", output_path])
@@ -225,13 +236,17 @@ class DockerTrainingRunner:
             "-v",
             f"{request.state_dir.resolve()}:/training/state:rw",
             "-w",
-            "/training/project",
+            "/training/custom" if request.kind == "custom" else "/training/project",
             "-e",
             "HOME=/training/state/home",
             "-e",
             "TMPDIR=/training/state/tmp",
             "-e",
-            "PYTHONPATH=/training/project/src",
+            (
+                "PYTHONPATH=/training/custom:/training/project/src"
+                if request.kind == "custom"
+                else "PYTHONPATH=/training/project/src"
+            ),
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
@@ -243,6 +258,24 @@ class DockerTrainingRunner:
             "-e",
             "TOKENIZERS_PARALLELISM=false",
         ]
+        if request.kind == "custom":
+            if request.script_dir is None:
+                raise ValueError("custom training requires script_dir")
+            cmd.extend(["-v", f"{request.script_dir.resolve()}:/training/custom:ro"])
+            cmd.extend([
+                "-e",
+                "TRAINING_KIND=custom",
+                "-e",
+                "TRAINING_OUTPUT_DIR=/training/output",
+                "-e",
+                "PYTHONUNBUFFERED=1",
+                "-e",
+                f"TRAINING_RECIPE_JSON={json.dumps(request.recipe, ensure_ascii=False, separators=(',', ':'))}",
+            ])
+            if request.model_dir is not None:
+                cmd.extend(["-e", "TRAINING_MODEL_DIR=/training/model"])
+            if request.data_dir is not None:
+                cmd.extend(["-e", "TRAINING_DATA_DIR=/training/data"])
         if request.model_dir is not None:
             cmd.extend(["-v", f"{request.model_dir.resolve()}:/training/model:ro"])
         if request.data_dir is not None:
@@ -252,7 +285,7 @@ class DockerTrainingRunner:
         if request.resume_checkpoint is not None:
             cmd.extend(["-v", f"{request.resume_checkpoint.resolve()}:/training/resume.pt:ro"])
         cmd.append(settings.training_image)
-        cmd.extend(["python", *cli_args])
+        cmd.extend(["python", "-u", *cli_args] if request.kind == "custom" else ["python", *cli_args])
         return cmd
 
     async def _force_remove_container(self, container_name: str) -> None:
@@ -299,27 +332,62 @@ class DockerTrainingRunner:
                 guard_reason="misconfigured",
                 message="未配置 TRAINING_IMAGE，无法启动训练容器",
             )
-        script_rel = {
-            "assoc_train": "scripts/train.py",
-            "assoc_retriever": "scripts/train_retriever.py",
-            "assoc_probe": "scripts/probe.py",
-        }.get(request.kind)
-        if script_rel is None:
-            return TrainingRunnerResult(returncode=None, guard_reason="misconfigured", message="未知训练任务类型")
-        project_root = request.project_dir
-        if project_root.is_symlink() or not project_root.is_dir():
-            return TrainingRunnerResult(
-                returncode=None,
-                guard_reason="misconfigured",
-                message="训练项目目录不存在，请检查 TRAINING_PROJECT_DIR",
-            )
-        script_path = project_root / script_rel
-        if script_path.is_symlink() or not script_path.is_file():
-            return TrainingRunnerResult(
-                returncode=None,
-                guard_reason="misconfigured",
-                message=f"训练项目缺少 {script_rel}",
-            )
+        if request.kind == "custom":
+            if request.script_dir is None or not request.entrypoint:
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message="自定义训练任务缺少脚本快照或入口文件",
+                )
+            script_root = request.script_dir
+            if script_root.is_symlink() or not script_root.is_dir():
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message="自定义训练脚本目录不存在",
+                )
+            try:
+                script_path = safe_resolve_under(script_root, request.entrypoint)
+            except Exception:
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message="自定义训练脚本入口路径非法",
+                )
+            if script_path.is_symlink() or not script_path.is_file():
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message=f"自定义训练脚本缺少入口文件: {request.entrypoint}",
+                )
+            if request.script_sha256 and sha256_file(script_path) != request.script_sha256:
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message="自定义训练脚本哈希不一致",
+                )
+        else:
+            script_rel = {
+                "assoc_train": "scripts/train.py",
+                "assoc_retriever": "scripts/train_retriever.py",
+                "assoc_probe": "scripts/probe.py",
+            }.get(request.kind)
+            if script_rel is None:
+                return TrainingRunnerResult(returncode=None, guard_reason="misconfigured", message="未知训练任务类型")
+            project_root = request.project_dir
+            if project_root.is_symlink() or not project_root.is_dir():
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message="训练项目目录不存在，请检查 TRAINING_PROJECT_DIR",
+                )
+            script_path = project_root / script_rel
+            if script_path.is_symlink() or not script_path.is_file():
+                return TrainingRunnerResult(
+                    returncode=None,
+                    guard_reason="misconfigured",
+                    message=f"训练项目缺少 {script_rel}",
+                )
 
         container_name = f"gpugw-train-{request.job_id}"
         log_path = request.work_dir / "train.log"
@@ -468,6 +536,10 @@ class TrainingBackend:
             recipe=dict(detail_spec.get("recipe") or {}),
             device=str(detail_spec.get("device") or settings.training_device),
             runtime_profile=settings.training_runtime_profile,
+            script_dir=(work_dir / "custom") if kind == "custom" else None,
+            entrypoint=detail_spec.get("entrypoint") if kind == "custom" else None,
+            script_args=tuple(detail_spec.get("script_args") or []) if kind == "custom" else (),
+            script_sha256=detail_spec.get("script_sha256") if kind == "custom" else None,
         )
 
     def _register_checkpoints(
@@ -543,21 +615,7 @@ class TrainingBackend:
         for directory in (output_dir, state_dir, state_dir / "home", state_dir / "tmp"):
             directory.mkdir(parents=True, exist_ok=True)
         request = self._build_request(detail.spec, work_dir)
-        request = TrainingRunRequest(
-            job_id=job_id,
-            kind=request.kind,
-            work_dir=request.work_dir,
-            output_dir=request.output_dir,
-            state_dir=request.state_dir,
-            project_dir=request.project_dir,
-            model_dir=request.model_dir,
-            data_dir=request.data_dir,
-            probe_dir=request.probe_dir,
-            resume_checkpoint=request.resume_checkpoint,
-            recipe=request.recipe,
-            device=request.device,
-            runtime_profile=request.runtime_profile,
-        )
+        request = replace(request, job_id=job_id)
         if request.resume_checkpoint is not None:
             if request.resume_checkpoint.is_symlink() or not request.resume_checkpoint.is_file():
                 return BackendResult(
@@ -590,6 +648,21 @@ class TrainingBackend:
                 message=f"训练执行异常: {type(exc).__name__}",
             )
 
+        try:
+            (work_dir / "runner_result.json").write_text(
+                json.dumps(
+                    {
+                        "returncode": runner_result.returncode,
+                        "exit_code": runner_result.returncode,
+                        "guard_reason": runner_result.guard_reason,
+                        "message": runner_result.message,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
         artifacts = collect_artifacts(output_dir)
         self._register_checkpoints(
             job_id=job_id,
@@ -638,6 +711,9 @@ class TrainingBackend:
             )
 
         summary_path = output_dir / "summary.json"
+        if detail.kind == "custom":
+            # 自定义训练脚本只需正常退出；如写了 summary.json 则由结果接口原样返回。
+            return BackendResult(status="succeeded", artifacts=artifacts)
         if summary_path.is_symlink() or not summary_path.is_file():
             return BackendResult(
                 status="failed",
