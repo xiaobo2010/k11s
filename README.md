@@ -115,7 +115,14 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 | [docs/TRAINING_API.md](docs/TRAINING_API.md) | 训练任务 API：能力查询、作业提交、恢复训练、metrics / logs / checkpoint 下载 |
 | [docs/CONTAINER_HOST_API.md](docs/CONTAINER_HOST_API.md) | 容器托管 Host API 设计与接口说明：配额、生命周期、幂等、端口代理与审计 |
 | [docs/CONTAINER_HOST_ROADMAP.md](docs/CONTAINER_HOST_ROADMAP.md) | 容器托管 API 演进规划 |
+| [mcp/k11s-mcp/server.py](mcp/k11s-mcp/server.py) | stdio MCP 服务器：覆盖网关任务/容器/产物与 xiaoboserver acemusic 统一管理 |
 | 运行时 `/docs`、`/openapi.json` | 由 FastAPI 自动生成的交互式接口文档与 OpenAPI Schema |
+
+### 本地 MCP 服务器
+
+`mcp/k11s-mcp/server.py` 仅依赖 Python 3 标准库，通过 stdio 提供 MCP 工具：`overview`、`api`、`jobs`、`job_get`、`job_cancel`、`job_download`、`training_capabilities`、`training_submit`、`scripts`、`containers`、`container_create`、`container_action`、`container_proxy`、`container_files`、`acemusic_status`、`acemusic_start`、`acemusic_stop`、`acemusic_generate`、`acemusic_library`。
+
+环境变量：`K11S_BASE_URL`（默认 `https://gpuapi.xiaobocloud.fun`）、`K11S_API_KEY_FILE`（默认 `~/.config/opencode/credentials/gpu-gateway-admin-key`）、`K11S_SSH_HOST`（默认 `xiaoboserver`）。acemusic 相关工具通过 SSH 调用远端的 acemusic CLI（默认路径 `/home/xiaobo2010/.local/bin/acemusic`，模型与输出位于 `/ssd/p5520/acemusic`）。共享 GPU 且无仲裁时，提交 GPU 作业前应先停止 acemusic 服务。
 
 ## API 与调用示例
 
@@ -564,6 +571,9 @@ k11s/
 │       └── app.js           # 前端交互逻辑
 ├── scripts/
 │   └── render_setup.py      # Blender 无头渲染参数注入脚本
+├── mcp/
+│   └── k11s-mcp/
+│       └── server.py        # stdio MCP 服务器（网关任务、容器与 acemusic）
 ├── deploy/
 │   ├── gpu-gateway.service  # systemd 服务单元模板
 │   └── sudoers.gpugw        # gpugw 专用 sudoers 规则模板
