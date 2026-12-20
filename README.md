@@ -27,6 +27,7 @@
 | Blender 无头渲染 | Docker 隔离（`--network none` + `--gpus all`）执行 `.blend` 渲染，AgX 色彩管理，支持 `PNG` / `JPEG` / `OPEN_EXR` 帧序列与可选的 ffmpeg NVENC 编码 |
 | ComfyUI 工作流 | 上传工作流与输入文件，提交、轮询、超时中断与产物回收；按需拉起并在结束后释放显存 |
 | Ollama / llama.cpp | 白名单下的原生与 OpenAI 兼容推理代理、流式透传、推理结束自动卸载；支持实验性推理参数注入 |
+| llama-assoc / k11s CLI | `/v1/llama-assoc/infer`（token ID）与 `/v1/llama-assoc/chat`（文本 prompt，网关 tokenize/decode、多模型切换、采样与 EOS 提前停止）；配套 `cli/k11s.py` 命令行 TUI 支持本地 llama.cpp 或远端 k11s 网关 |
 | 受管容器 | 镜像白名单、CPU/内存/GPU 配额账本、幂等控制、端口发布与受鉴权代理、日志、空闲休眠与自动销毁 |
 | 白名单训练 | `assoc_train` / `assoc_retriever` / `assoc_probe` 作业，资产哈希校验、断点恢复、隔离执行与产物下载 |
 | 配额与公平调度 | 单 worker 全局 FIFO GPU 租约、按墙钟时间计费、周期自动重置、排队上限与取消/超时语义 |
@@ -136,6 +137,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 | ComfyUI | `POST /v1/comfyui/jobs` | Bearer + `comfyui` scope |
 | 统一任务 | `/v1/jobs`、`/v1/jobs/{id}`、`/v1/jobs/{id}/cancel`、`/v1/jobs/{id}/artifacts/{name}`、`/v1/jobs/{id}/artifacts.zip` | Bearer |
 | Ollama 代理 | `/v1/ollama/*`（只读 GET 白名单 + 推理 POST 白名单） | Bearer + `ollama` scope |
+| llama-assoc | `/v1/llama-assoc/infer`、`/v1/llama-assoc/chat`、`/v1/llama-assoc/models` | Bearer + `ollama` scope |
 | 受管容器 | `/v1/containers`、`/v1/containers/quota`、`/v1/containers/batch`、`/v1/containers/{id}/*` | Bearer + `containers` scope |
 | 训练作业 | `/v1/training/jobs`、`/v1/training/capabilities`、`/v1/training/jobs/{id}/*` | Bearer + `training` scope |
 | 管理接口 | `/v1/admin/*`（Key、任务、状态、容器镜像、审计、训练资产） | Bearer + `admin` scope |
@@ -216,6 +218,28 @@ curl -sS https://gpu.example.com/v1/ollama/v1/chat/completions \
 
 OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1`，`api_key` 填入网关颁发的 `gpuk_...` Key。
 
+### llama-assoc 对话推理与 `k11s` CLI
+
+`llama-assoc` 接口默认关闭（`LLAMA_ASSOC_ENABLED=false`）；开启并配置 `LLAMA_ASSOC_BINARY`、`LLAMA_ASSOC_TOKENIZER` 与 `LLAMA_ASSOC_MODELS` 后提供：
+
+- `GET /v1/llama-assoc/models`：返回已配置模型列表（`id`、`title`、`subtitle`、`assoc`、`available`）。
+- `POST /v1/llama-assoc/chat`：文本 prompt 推理。请求字段 `model`、`prompt`，可选 `format`（`chat` 默认 / `raw`）、`think`（默认 `false`）、`generate`（默认 1024，上限 `LLAMA_ASSOC_MAX_GENERATE_TOKENS`）、`temperature`、`top_p`、`top_k`、`repeat_penalty`、`repeat_last_n`。以 `答案：` 结尾的 prompt 自动按 raw 处理；返回 `model`、`text`、`generated`、`generated_tokens`、`stopped`、`elapsed_ms`、`window_ms`、`path`、`trace`。
+- `POST /v1/llama-assoc/infer`：兼容旧版的纯 token ID 接口（`ids`、`generate`），行为不变。
+- 两个推理接口共用全局 FIFO GPU 租约（`kind="llama_assoc"`）与配额计费；同一时间只保留一个当前模型的常驻 `llama-assoc --server` 子进程，切换模型时自动重启。
+
+CLI 位于 `cli/k11s.py`，自动选择后端：检测到本地资产时用本地 llama.cpp 子进程，否则连接远端 k11s 网关（`--backend auto|local|remote` 可强制）。
+
+```bash
+k11s list
+k11s run base-0.6b
+k11s --compare joint,dense
+k11s --compare joint-0.6b,base-0.6b -p '用两句话解释光合作用' --tokens 256
+k11s --backend local list                       # xiaoboserver 上用本地 llama.cpp
+k11s --backend remote --base-url https://gpuapi.xiaobocloud.fun run base
+```
+
+CLI 环境变量：`K11S_BACKEND`（`auto`）、`K11S_BASE_URL`（默认 `https://gpuapi.xiaobocloud.fun`）、`K11S_API_KEY_FILE`（默认 `~/.config/opencode/credentials/gpu-gateway-admin-key`）、`K11S_API_KEY`（优先于 key 文件）、`K11S_LOCAL_ROOT`（默认 `/ssd/7a40/assoc-r9-1p7b`）、`K11S_LOCAL_BINARY`、`K11S_LOCAL_TOKENIZER`。本地模式需要 Python `rich` 与 `tokenizers`；远端模式只需要 `rich` 和标准库。
+
 ## 统一错误格式与常见状态码
 
 所有错误响应采用统一 JSON 结构：
@@ -290,6 +314,16 @@ OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1
 | `OLLAMA_PARAM_INJECTION_ENABLED` | `true` | 是否接受 `inference_params` 对象或 `X-Inference-Params` 请求头注入/覆盖推理参数 |
 | `OLLAMA_MAX_INFERENCE_PARAMS` | `64` | 单次注入推理参数最大键数（1..256） |
 | `OLLAMA_DEFAULT_OPTIONS` | 空 | 网关级默认推理参数 JSON 对象（请求参数优先于默认值） |
+| `LLAMA_ASSOC_ENABLED` | `false` | 是否启用 `/v1/llama-assoc/*`；关闭时返回 `503 llama_assoc_disabled` |
+| `LLAMA_ASSOC_BINARY` | `/usr/local/bin/llama-assoc` | 修改版 `llama-assoc` 可执行文件绝对路径（启用时必填） |
+| `LLAMA_ASSOC_BACKBONE` / `LLAMA_ASSOC_SIDECAR` | 空 / `-` | 旧版单模型 `/v1/llama-assoc/infer` 使用的 backbone 与 sidecar（`-` 表示无关联参数） |
+| `LLAMA_ASSOC_TOKENIZER` | 空 | `/v1/llama-assoc/chat` 使用的 `tokenizer.json` 绝对路径（需安装 `tokenizers`） |
+| `LLAMA_ASSOC_MODELS` | 空 | 多模型注册表 JSON：`{ "<id>": { "backbone": "<abs>", "sidecar": "<abs 或 ->", "title": "...", "subtitle": "..." } }` |
+| `LLAMA_ASSOC_THREADS` | `0` | 子进程 `--threads`；`0` 表示交给 llama.cpp 默认 |
+| `LLAMA_ASSOC_MAX_PROMPT_TOKENS` | `8192` | 单次 prompt token 上限 |
+| `LLAMA_ASSOC_MAX_GENERATE_TOKENS` | `4096` | 单次生成 token 上限（1..4096） |
+| `LLAMA_ASSOC_MAX_TOTAL_TOKENS` | `40960` | prompt 与生成 token 总上限 |
+| `LLAMA_ASSOC_MAX_BODY_BYTES` / `LLAMA_ASSOC_MAX_RESPONSE_BYTES` | `1048576` / `4194304` | 请求体与子进程响应字节上限 |
 | `BLENDER_CONTAINER_IMAGE` | `ghcr.io/linuxserver/blender:latest` | Blender 容器镜像 |
 | `BLENDER_CONTAINER_USER` | 空 | 容器运行用户 `uid:gid`；留空则使用网关进程当前 `uid:gid` |
 | `BLENDER_RENDER_SETUP` | `scripts/render_setup.py` | 注入到容器的渲染配置脚本路径 |
@@ -439,7 +473,7 @@ curl -fsS http://127.0.0.1:8787/healthz
 
 - 身份头：`X-Authentik-Uid`（必填，缺失或为空返回 `401` `unauthorized`）、`X-Authentik-Username`、`X-Authentik-Email`、`X-Authentik-Name`、`X-Authentik-Groups`（多个组名使用 `|` 或 `,` 分隔）。
 - 反代覆盖范围：Caddy 必须对 `/`、`/admin`、`/static/*`、`/v1/sso*` 启用 `forward_auth`，将 Authentik 返回的 `X-Authentik-*` 头转发到后端，并注入 `X-Gateway-SSO-Secret`（值为 `SSO_PROXY_SECRET`）。
-- 防伪造要求：上游 Caddy **必须先清除或覆盖客户端原始传入的 `X-Authentik-*` 与 `X-Gateway-SSO-Secret` 头**，绝不能直接透传不可信客户端头；Bearer API 路由（`/v1/me`、`/v1/capabilities`、`/v1/blender/*`、`/v1/comfyui/*`、`/v1/ollama/*`、`/v1/jobs/*`、`/v1/containers`、`/v1/containers/*`、`/v1/admin/*`）继续走 `Authorization: Bearer gpuk_...` 鉴权，不应强制登录跳转（注意在 Caddy Bearer 直通白名单中需加入 `/v1/containers` 与 `/v1/containers/*`）。
+- 防伪造要求：上游 Caddy **必须先清除或覆盖客户端原始传入的 `X-Authentik-*` 与 `X-Gateway-SSO-Secret` 头**，绝不能直接透传不可信客户端头；Bearer API 路由（`/v1/me`、`/v1/capabilities`、`/v1/blender/*`、`/v1/comfyui/*`、`/v1/ollama/*`、`/v1/llama-assoc/*`、`/v1/jobs/*`、`/v1/containers`、`/v1/containers/*`、`/v1/training/*`、`/v1/admin/*`）继续走 `Authorization: Bearer gpuk_...` 鉴权，不应强制登录跳转（注意在 Caddy Bearer 直通白名单中需加入 `/v1/containers`、`/v1/containers/*` 与 `/v1/llama-assoc/*`）。
 - `SSO_ENABLED=false` 时，所有 `/v1/sso/*` 接口返回 `403`（`error.code: sso_disabled`）。
 
 ### SSO 页面与 API 路由清单
@@ -553,6 +587,7 @@ k11s/
 │   │   ├── blender.py       # Docker 渲染与 ffmpeg NVENC 编码
 │   │   ├── comfyui.py       # ComfyUI 上传、提交、轮询、中断与产物回收
 │   │   ├── ollama.py        # Ollama 白名单代理、流式透传与模型卸载
+│   │   ├── llama_assoc.py   # llama-assoc 子进程、多模型切换、采样与 tokenize/decode
 │   │   ├── training.py      # 训练容器隔离执行与 checkpoint 登记
 │   │   └── artifacts.py     # 产物目录扫描
 │   ├── routers/
@@ -564,11 +599,15 @@ k11s/
 │   │   ├── training.py      # /v1/training/* 与 /v1/admin/training/* 训练接口
 │   │   ├── blender.py       # POST /v1/blender/jobs
 │   │   ├── comfyui.py       # POST /v1/comfyui/jobs
+│   │   ├── llama_assoc.py   # /v1/llama-assoc/* 推理与模型列表
 │   │   └── ollama.py        # /v1/ollama/* 白名单代理
 │   └── static/
 │       ├── index.html       # 自包含 SSO 管理与自助 SPA（无外部 CDN）
 │       ├── app.css          # 运维控制台主题与响应式样式
 │       └── app.js           # 前端交互逻辑
+├── cli/
+│   ├── k11s.py              # k11s 命令行 TUI（本地 llama.cpp / 远端 k11s 网关）
+│   └── samples.json         # TUI 内置公开样例
 ├── scripts/
 │   └── render_setup.py      # Blender 无头渲染参数注入脚本
 ├── mcp/

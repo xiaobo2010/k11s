@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from app.backends import llama_assoc as llama_assoc_module
-from app.config import Settings, load_settings
+from app.config import LlamaAssocModel, Settings, load_settings
 from app.db import Database
 from app.main import create_app
 from tests.conftest import make_key
@@ -82,6 +82,23 @@ _FAKE_SERVER = textwrap.dedent(
             continue
         if 777 in ids:
             sys.stdout.write("[" * 1500 + "]" * 1500 + "\n")
+            sys.stdout.flush()
+            continue
+        if 888 in ids:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ids": ids,
+                        "generated": [42],
+                        "trace": [],
+                        "path": [],
+                        "stopped": True,
+                        "timings": {"window_ms": 1.5},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
             sys.stdout.flush()
             continue
         count = request.get("generate", 2)
@@ -707,6 +724,8 @@ def test_llama_assoc_invalid_config_when_disabled_is_ignored(
         "LLAMA_ASSOC_MAX_GENERATE_TOKENS",
         "LLAMA_ASSOC_MAX_TOTAL_TOKENS",
         "LLAMA_ASSOC_MAX_RESPONSE_BYTES",
+        "LLAMA_ASSOC_TOKENIZER",
+        "LLAMA_ASSOC_MODELS",
     ):
         monkeypatch.delenv(name, raising=False)
     env_file = tmp_path / "disabled.env"
@@ -724,6 +743,8 @@ def test_llama_assoc_invalid_config_when_disabled_is_ignored(
                 "LLAMA_ASSOC_MAX_GENERATE_TOKENS=bad",
                 "LLAMA_ASSOC_MAX_TOTAL_TOKENS=bad",
                 "LLAMA_ASSOC_MAX_RESPONSE_BYTES=bad",
+                "LLAMA_ASSOC_TOKENIZER=relative/tokenizer.json",
+                "LLAMA_ASSOC_MODELS={not-json",
             ]
         )
         + "\n",
@@ -736,6 +757,8 @@ def test_llama_assoc_invalid_config_when_disabled_is_ignored(
     assert cfg.llama_assoc_sidecar == "-"
     assert cfg.llama_assoc_threads == 0
     assert cfg.llama_assoc_max_body_bytes == 1048576
+    assert cfg.llama_assoc_tokenizer is None
+    assert cfg.llama_assoc_models == {}
 
     enabled_file = tmp_path / "enabled.env"
     enabled_file.write_text(

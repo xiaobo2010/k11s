@@ -88,6 +88,19 @@ def _env_positive_float(env_file_map: dict[str, str], name: str, default: float)
 
 
 @dataclass(frozen=True)
+class LlamaAssocModel:
+    id: str
+    backbone: Path
+    sidecar: str = "-"
+    title: str = ""
+    subtitle: str = ""
+
+    @property
+    def assoc(self) -> bool:
+        return self.sidecar != "-"
+
+
+@dataclass(frozen=True)
 class Settings:
     project_root: Path
     data_dir: Path
@@ -168,9 +181,11 @@ class Settings:
     llama_assoc_threads: int = 0
     llama_assoc_max_body_bytes: int = 1048576
     llama_assoc_max_prompt_tokens: int = 8192
-    llama_assoc_max_generate_tokens: int = 256
+    llama_assoc_max_generate_tokens: int = 4096
     llama_assoc_max_total_tokens: int = 40960
     llama_assoc_max_response_bytes: int = 4194304
+    llama_assoc_tokenizer: Path | None = None
+    llama_assoc_models: dict[str, LlamaAssocModel] = field(default_factory=dict)
     training_enabled: bool = False
     training_dir: Path | None = None
     training_project_dir: Path | None = None
@@ -398,6 +413,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         llama_assoc_max_generate_tokens=llama_assoc["max_generate_tokens"],
         llama_assoc_max_total_tokens=llama_assoc["max_total_tokens"],
         llama_assoc_max_response_bytes=llama_assoc["max_response_bytes"],
+        llama_assoc_tokenizer=llama_assoc["tokenizer"],
+        llama_assoc_models=llama_assoc["models"],
         training_enabled=_env_bool(env_map, "TRAINING_ENABLED", False),
         training_dir=training_dir,
         training_project_dir=training_project_dir,
@@ -510,6 +527,22 @@ def _load_llama_assoc_settings(env_map: dict[str, str]) -> dict[str, object]:
             value = min(high, value)
         return value
 
+    tokenizer = parse_path(
+        None,
+        lambda raw: _parse_optional_abs_path(raw, "LLAMA_ASSOC_TOKENIZER"),
+        _env_get(env_map, "LLAMA_ASSOC_TOKENIZER", ""),
+        strict=enabled,
+    )
+    models: dict[str, LlamaAssocModel] = {}
+    raw_models = _env_get(env_map, "LLAMA_ASSOC_MODELS", "").strip()
+    if raw_models:
+        try:
+            models = _parse_llama_assoc_models(raw_models)
+        except ValueError:
+            if enabled:
+                raise
+            models = {}
+
     return {
         "enabled": enabled,
         "binary": binary,
@@ -518,9 +551,11 @@ def _load_llama_assoc_settings(env_map: dict[str, str]) -> dict[str, object]:
         "threads": parse_int("LLAMA_ASSOC_THREADS", 0, low=0, high=1024),
         "max_body_bytes": parse_int("LLAMA_ASSOC_MAX_BODY_BYTES", 1048576, low=256),
         "max_prompt_tokens": parse_int("LLAMA_ASSOC_MAX_PROMPT_TOKENS", 8192, low=1, high=40960),
-        "max_generate_tokens": parse_int("LLAMA_ASSOC_MAX_GENERATE_TOKENS", 256, low=1, high=4096),
+        "max_generate_tokens": parse_int("LLAMA_ASSOC_MAX_GENERATE_TOKENS", 4096, low=1, high=4096),
         "max_total_tokens": parse_int("LLAMA_ASSOC_MAX_TOTAL_TOKENS", 40960, low=2, high=40960),
         "max_response_bytes": parse_int("LLAMA_ASSOC_MAX_RESPONSE_BYTES", 4194304, low=1024),
+        "tokenizer": tokenizer,
+        "models": models,
     }
 
 
@@ -552,6 +587,51 @@ def _parse_sidecar(raw: str) -> str:
     if not path.is_absolute():
         raise ValueError("LLAMA_ASSOC_SIDECAR 必须是绝对路径或 -")
     return str(path)
+
+
+_LLAMA_ASSOC_MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_LLAMA_ASSOC_MODEL_KEYS = {"backbone", "sidecar", "title", "subtitle"}
+
+
+def _parse_llama_assoc_models(raw: str) -> dict[str, LlamaAssocModel]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("LLAMA_ASSOC_MODELS 必须是合法 JSON 对象") from exc
+    if not isinstance(data, dict):
+        raise ValueError("LLAMA_ASSOC_MODELS 必须是 JSON 对象")
+    models: dict[str, LlamaAssocModel] = {}
+    for model_id, spec in data.items():
+        if not isinstance(model_id, str) or not _LLAMA_ASSOC_MODEL_ID_RE.match(model_id):
+            raise ValueError(f"非法的模型 ID: {model_id!r}")
+        if not isinstance(spec, dict):
+            raise ValueError(f"LLAMA_ASSOC_MODELS.{model_id} 必须是 JSON 对象")
+        unknown = sorted(set(spec) - _LLAMA_ASSOC_MODEL_KEYS)
+        if unknown:
+            raise ValueError(f"LLAMA_ASSOC_MODELS.{model_id} 含未知字段: {', '.join(unknown)}")
+        backbone_raw = spec.get("backbone")
+        if not isinstance(backbone_raw, str):
+            raise ValueError(f"LLAMA_ASSOC_MODELS.{model_id}.backbone 必须是非空绝对路径")
+        backbone = _parse_required_abs_path(backbone_raw, f"LLAMA_ASSOC_MODELS.{model_id}.backbone")
+        sidecar_raw = spec.get("sidecar", "-")
+        if not isinstance(sidecar_raw, str):
+            raise ValueError(f"LLAMA_ASSOC_MODELS.{model_id}.sidecar 必须是绝对路径或 -")
+        try:
+            sidecar = _parse_sidecar(sidecar_raw)
+        except ValueError as exc:
+            raise ValueError(f"LLAMA_ASSOC_MODELS.{model_id}.sidecar 必须是绝对路径或 -") from exc
+        title = spec.get("title", "")
+        subtitle = spec.get("subtitle", "")
+        if not isinstance(title, str) or not isinstance(subtitle, str):
+            raise ValueError(f"LLAMA_ASSOC_MODELS.{model_id} 的 title/subtitle 必须是字符串")
+        models[model_id] = LlamaAssocModel(
+            id=model_id,
+            backbone=backbone,
+            sidecar=sidecar,
+            title=title,
+            subtitle=subtitle,
+        )
+    return models
 
 
 def _parse_readonly_paths(raw: str) -> tuple[str, ...]:
