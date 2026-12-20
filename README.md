@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/xiaobo2010/k11s/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/xiaobo2010/k11s/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
   <img alt="Python" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white">
 </p>
@@ -600,4 +600,4 @@ k11s/
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。
+本项目采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE，仅排除 Anthropic 及其关联方，属 source-available）。
