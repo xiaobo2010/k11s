@@ -3,19 +3,21 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import http.client
 import json
 import os
+import queue
+import select
 import ssl
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from rich import box
 from rich.console import Console, Group
@@ -50,6 +52,12 @@ def build_chat_prompt(prompt: str, think: bool) -> str:
     if not think:
         text += " thinking\n\n</think>\n\n"
     return text
+
+
+def is_raw_prompt(prompt: str, prompt_format: str) -> bool:
+    if prompt_format != "chat" or IM_START in prompt:
+        return True
+    return prompt.rstrip().endswith("答案：")
 
 
 @dataclass
@@ -322,6 +330,11 @@ class Engine:
     def refresh_models(self) -> dict[str, ModelSpec]:
         return self.models
 
+    def prepare_prompt(self, prompt: str, prompt_format: str, think: bool) -> str:
+        if is_raw_prompt(prompt, prompt_format):
+            return prompt
+        return build_chat_prompt(prompt, think)
+
     def encode(self, prompt: str) -> list[int]:
         ids = self.tokenizer.encode(prompt, add_special_tokens=False).ids
         if not ids:
@@ -329,6 +342,12 @@ class Engine:
         if len(ids) > MAX_PROMPT_TOKENS:
             raise ValueError(f"prompt 超过 {MAX_PROMPT_TOKENS} tokens（当前 {len(ids)}）")
         return ids
+
+    def encode_prompt(self, prompt: str, prompt_format: str, think: bool) -> list[int]:
+        return self.encode(self.prepare_prompt(prompt, prompt_format, think))
+
+    def prompt_tokens(self, prompt: str, prompt_format: str, think: bool) -> int | None:
+        return len(self.encode_prompt(prompt, prompt_format, think))
 
     def run_one(self, key: str, ids: list[int], max_tokens: int, sampling: dict | None = None) -> dict:
         spec = self.models[key]
@@ -365,12 +384,20 @@ class Engine:
                 "elapsed_ms": round((time.time() - t0) * 1000, 1),
             }
 
-    def generate(self, keys: list[str], ids: list[int], max_tokens: int,
-                 sampling: dict | None = None) -> dict[str, dict]:
+    def generate(
+        self,
+        keys: list[str],
+        prompt: str,
+        max_tokens: int,
+        sampling: dict | None,
+        prompt_format: str,
+        think: bool,
+    ) -> tuple[dict[str, dict], int | None]:
+        ids = self.encode_prompt(prompt, prompt_format, think)
         results: dict[str, dict] = {}
         if len(keys) == 1:
             results[keys[0]] = self.run_one(keys[0], ids, max_tokens, sampling)
-            return results
+            return results, len(ids)
         with ThreadPoolExecutor(max_workers=len(keys)) as pool:
             futures = {
                 pool.submit(self.run_one, key, ids, max_tokens, sampling): key
@@ -378,7 +405,102 @@ class Engine:
             }
             for future, key in futures.items():
                 results[key] = future.result()
-        return results
+        return results, len(ids)
+
+
+class _ConnectionPool:
+    def __init__(self, base_url: str) -> None:
+        parsed = urlsplit(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"非法的网关地址：{base_url}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self._ssl = ssl.create_default_context() if parsed.scheme == "https" else None
+        self._idle: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(maxsize=8)
+
+    def _new(self) -> http.client.HTTPConnection:
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(
+                self.host, self.port, timeout=60, context=self._ssl
+            )
+        return http.client.HTTPConnection(self.host, self.port, timeout=60)
+
+    @staticmethod
+    def _stale(conn: http.client.HTTPConnection) -> bool:
+        sock = conn.sock
+        if sock is None:
+            return True
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+        except Exception:
+            return True
+        return bool(readable)
+
+    def _borrow(self) -> http.client.HTTPConnection:
+        while True:
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                return self._new()
+            if self._stale(conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            return conn
+
+    def _release(self, conn: http.client.HTTPConnection, reusable: bool) -> None:
+        if reusable and not self._stale(conn):
+            try:
+                self._idle.put_nowait(conn)
+                return
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        while True:
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        data: bytes | None,
+        timeout: float,
+    ) -> tuple[int, bytes]:
+        conn = self._borrow()
+        try:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            conn.request(method, self.base_path + path, body=data, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+            reusable = not response.will_close
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        self._release(conn, reusable)
+        return status, raw
 
 
 class RemoteEngine:
@@ -391,7 +513,7 @@ class RemoteEngine:
         self.available: dict[str, bool] = {}
         self.last_error: str | None = None
         self.threads = 0
-        self._ssl = ssl.create_default_context() if self.base_url.startswith("https://") else None
+        self._pool = _ConnectionPool(self.base_url)
 
     def _request(
         self,
@@ -402,7 +524,6 @@ class RemoteEngine:
         timeout: int = 60,
         extra_headers: dict[str, str] | None = None,
     ) -> dict:
-        url = self.base_url + path
         headers = {"Accept": "application/json", "User-Agent": "k11s-cli/1.0"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
@@ -412,23 +533,20 @@ class RemoteEngine:
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout, context=self._ssl) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            message = f"HTTP {exc.code}"
+            status, raw = self._pool.request(method, path, headers, data, timeout)
+        except Exception as exc:
+            raise BackendError(f"连接 k11s 网关失败 ({self.base_url}): {exc}") from exc
+        if status >= 400:
+            message = f"HTTP {status}"
             try:
                 body = json.loads(raw.decode("utf-8", "replace"))
                 error = body.get("error") if isinstance(body, dict) else None
                 if isinstance(error, dict):
-                    message = f"HTTP {exc.code} {error.get('code')}: {error.get('message')}"
+                    message = f"HTTP {status} {error.get('code')}: {error.get('message')}"
             except Exception:
                 pass
-            raise BackendError(message) from exc
-        except Exception as exc:
-            raise BackendError(f"连接 k11s 网关失败 ({self.base_url}): {exc}") from exc
+            raise BackendError(message)
         if not raw:
             return {}
         try:
@@ -475,7 +593,10 @@ class RemoteEngine:
         return models
 
     def stop_all(self) -> None:
-        pass
+        self._pool.close()
+
+    def prompt_tokens(self, prompt: str, prompt_format: str, think: bool) -> int | None:
+        return None
 
     def set_threads(self, threads: int) -> None:
         self.threads = threads
@@ -553,13 +674,13 @@ class RemoteEngine:
         sampling: dict | None,
         prompt_format: str,
         think: bool,
-    ) -> dict[str, dict]:
+    ) -> tuple[dict[str, dict], int | None]:
         results: dict[str, dict] = {}
         if len(keys) == 1:
             results[keys[0]] = self.run_one(
                 keys[0], prompt, max_tokens, sampling, prompt_format, think
             )
-            return results
+            return results, None
         with ThreadPoolExecutor(max_workers=len(keys)) as pool:
             futures = {
                 pool.submit(
@@ -569,7 +690,7 @@ class RemoteEngine:
             }
             for future, key in futures.items():
                 results[key] = future.result()
-        return results
+        return results, None
 
 
 class App:
@@ -743,9 +864,7 @@ class App:
         self.console.print(grid)
 
     def is_raw_prompt(self, prompt: str) -> bool:
-        if self.prompt_format != "chat" or IM_START in prompt:
-            return True
-        return prompt.rstrip().endswith("答案：")
+        return is_raw_prompt(prompt, self.prompt_format)
 
     def effective_temperature(self, raw: bool | None = None) -> float:
         if self.temperature is not None:
@@ -764,30 +883,16 @@ class App:
             "repeat_last_n": 64,
         }
 
-    def prepare_text(self, prompt: str) -> str:
-        if self.is_raw_prompt(prompt):
-            return prompt
-        return build_chat_prompt(prompt, self.think)
-
-    def encode_prompt(self, prompt: str) -> list[int]:
-        return self.engine.encode(self.prepare_text(prompt))
-
-    def _execute(self, prompt: str, limit: int):
-        raw = self.is_raw_prompt(prompt)
-        sampling = self.sampling(raw)
-        if self.engine.mode == "remote":
-            results = self.engine.generate(
-                self.selected,
-                prompt,
-                limit,
-                sampling,
-                self.prompt_format,
-                self.think,
-            )
-            return results, None
-        ids = self.engine.encode(self.prepare_text(prompt))
-        results = self.engine.generate(self.selected, ids, limit, sampling)
-        return results, len(ids)
+    def _execute(self, prompt: str, limit: int) -> tuple[dict[str, dict], int | None]:
+        sampling = self.sampling(self.is_raw_prompt(prompt))
+        return self.engine.generate(
+            self.selected,
+            prompt,
+            limit,
+            sampling,
+            self.prompt_format,
+            self.think,
+        )
 
     def run_prompt(self, prompt: str, max_tokens: int | None = None) -> None:
         if not prompt.strip():
@@ -795,13 +900,8 @@ class App:
         limit = max_tokens or self.max_tokens
         limit = max(1, min(MAX_GENERATE_TOKENS, int(limit)))
         try:
-            raw = self.is_raw_prompt(prompt)
-            sampling = self.sampling(raw)
-            if self.engine.mode == "remote":
-                prompt_tokens = None
-            else:
-                ids = self.engine.encode(self.prepare_text(prompt))
-                prompt_tokens = len(ids)
+            sampling = self.sampling(self.is_raw_prompt(prompt))
+            prompt_tokens = self.engine.prompt_tokens(prompt, self.prompt_format, self.think)
         except Exception as exc:
             self.console.print(Panel(Text(str(exc), style="bold red"), title="提示错误", border_style="red"))
             return
@@ -812,17 +912,14 @@ class App:
             f"[cyan]推理中[/] · {labels} · {detail}上限 {limit} tokens",
             spinner="dots",
         ):
-            if self.engine.mode == "remote":
-                results = self.engine.generate(
-                    self.selected,
-                    prompt,
-                    limit,
-                    sampling,
-                    self.prompt_format,
-                    self.think,
-                )
-            else:
-                results = self.engine.generate(self.selected, ids, limit, sampling)
+            results, _ = self.engine.generate(
+                self.selected,
+                prompt,
+                limit,
+                sampling,
+                self.prompt_format,
+                self.think,
+            )
         self.render_results(results)
 
     def show_models(self) -> None:
@@ -1112,7 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare", nargs="?", const="joint,dense", help="并排对比模型，默认 joint,dense")
     parser.add_argument("-p", "--prompt", help="一次性提示词，不进入交互")
     parser.add_argument("--tokens", type=int, default=DEFAULT_MAX_TOKENS, help=f"最多生成 token（默认 {DEFAULT_MAX_TOKENS}）")
-    parser.add_argument("--threads", type=int, default=32, help="每模型线程数（本地模式，默认 32）")
+    parser.add_argument("--threads", type=int, default=48, help="每模型线程数（本地模式，默认 48）")
     parser.add_argument("--format", choices=("chat", "raw"), default="chat", help="提示词格式（默认 chat 对话模板）")
     parser.add_argument("--think", action="store_true", help="启用 Qwen3 思考模式")
     parser.add_argument("--temperature", type=float, default=None, help="采样温度（默认 chat 0.7 / raw 0 贪心）")
@@ -1201,7 +1298,11 @@ def main(argv: list[str] | None = None) -> int:
             except OSError as exc:
                 console.print(f"[red]无法读取 k11s API Key：{key_path}（{exc}）[/]")
                 return 1
-        engine = RemoteEngine(args.base_url, api_key, default_models(None))
+        try:
+            engine = RemoteEngine(args.base_url, api_key, default_models(None))
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/]")
+            return 2
         try:
             engine.refresh_models()
         except BackendError as exc:

@@ -337,6 +337,7 @@ def test_llama_assoc_chat_validation_and_model_switch(
     settings: Settings, tmp_path: Path
 ) -> None:
     cfg, state_path = _chat_settings(settings, tmp_path, two_models=True)
+    cfg = replace(cfg, llama_assoc_max_resident_models=1)
     app = create_app(cfg)
     tokenizer = _FakeTokenizer()
 
@@ -412,5 +413,64 @@ def test_llama_assoc_chat_validation_and_model_switch(
                     await asyncio.sleep(0.05)
                 else:
                     raise AssertionError("old llama-assoc process was not stopped")
+
+    asyncio.run(_run())
+
+
+def test_llama_assoc_chat_model_cache_reuses_resident_processes(
+    settings: Settings, tmp_path: Path
+) -> None:
+    cfg, state_path = _chat_settings(settings, tmp_path, two_models=True)
+    cfg = replace(cfg, llama_assoc_max_resident_models=2)
+    app = create_app(cfg)
+    tokenizer = _FakeTokenizer()
+
+    async def _run() -> None:
+        app.state.llama_assoc_backend._tokenizer = tokenizer
+        lines: list[tuple[int, int]] = []
+        async with app.router.lifespan_context(app):
+            db: Database = app.state.db
+            _, token = make_key(db, scopes=["ollama"])
+            headers = {"Authorization": f"Bearer {token}"}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                first = await client.post(
+                    _CHAT, headers=headers, json={"model": "joint", "prompt": "hi", "generate": 1}
+                )
+                assert first.status_code == 200, first.text
+                switched = await client.post(
+                    _CHAT, headers=headers, json={"model": "dense", "prompt": "hi", "generate": 1}
+                )
+                assert switched.status_code == 200, switched.text
+                lines = _spawn_lines(state_path)
+                assert len(lines) == 2
+                for parent, child in lines:
+                    os.kill(parent, 0)
+                    os.kill(child, 0)
+
+                back = await client.post(
+                    _CHAT, headers=headers, json={"model": "joint", "prompt": "hi", "generate": 1}
+                )
+                assert back.status_code == 200, back.text
+                assert back.json()["model"] == "joint"
+                assert _spawn_lines(state_path) == lines
+                still = await client.post(
+                    _CHAT, headers=headers, json={"model": "dense", "prompt": "hi", "generate": 1}
+                )
+                assert still.status_code == 200, still.text
+                assert _spawn_lines(state_path) == lines
+
+        deadline = asyncio.get_event_loop().time() + 3.0
+        pending = {pid for pair in lines for pid in pair}
+        while pending and asyncio.get_event_loop().time() < deadline:
+            for pid in list(pending):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pending.discard(pid)
+            if pending:
+                await asyncio.sleep(0.05)
+        assert not pending, f"resident llama-assoc processes were not stopped on close: {sorted(pending)}"
 
     asyncio.run(_run())

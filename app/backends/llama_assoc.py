@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -61,10 +62,15 @@ class LlamaAssocBackend:
         self.settings = settings
         self.db = db
         self.arbiter = arbiter
-        self._proc: asyncio.subprocess.Process | None = None
-        self._proc_model_key: str | None = None
+        self._procs: OrderedDict[str, asyncio.subprocess.Process] = OrderedDict()
         self._tokenizer: Any | None = None
         self._lock = asyncio.Lock()
+
+    @property
+    def _proc(self) -> asyncio.subprocess.Process | None:
+        if not self._procs:
+            return None
+        return next(reversed(self._procs.values()))
 
     @staticmethod
     def _model_target(model: LlamaAssocModel | None) -> tuple[Path | None, str, str]:
@@ -152,9 +158,11 @@ class LlamaAssocBackend:
                 await asyncio.wait_for(proc.wait(), timeout=_FINAL_WAIT_SECONDS)
 
     async def _discard_process(self, proc: asyncio.subprocess.Process | None) -> None:
-        if proc is not None and self._proc is proc:
-            self._proc = None
-            self._proc_model_key = None
+        if proc is not None:
+            for key, existing in list(self._procs.items()):
+                if existing is proc:
+                    del self._procs[key]
+                    break
         await self._stop_process(proc, graceful=False)
 
     async def _read_line(
@@ -239,11 +247,17 @@ class LlamaAssocBackend:
         model: LlamaAssocModel | None = None,
     ) -> asyncio.subprocess.Process:
         _, _, target_key = self._model_target(model)
-        proc = self._proc
-        if proc is not None and proc.returncode is None and self._proc_model_key == target_key:
+        proc = self._procs.get(target_key)
+        if proc is not None and proc.returncode is None:
+            self._procs.move_to_end(target_key)
             return proc
         if proc is not None:
             await self._discard_process(proc)
+
+        limit = max(1, self.settings.llama_assoc_max_resident_models)
+        while len(self._procs) >= limit:
+            _, evicted = self._procs.popitem(last=False)
+            await self._stop_process(evicted, graceful=True)
 
         self._validate_launch_inputs(model)
         command = self._build_command(model)
@@ -264,8 +278,7 @@ class LlamaAssocBackend:
         except (OSError, ValueError) as exc:
             raise LlamaAssocStartupError("启动 llama-assoc 子进程失败") from exc
 
-        self._proc = proc
-        self._proc_model_key = target_key
+        self._procs[target_key] = proc
         try:
             response = await self._exchange(proc, {"ping": True}, deadline_mono)
             if response != {"pong": True}:
@@ -822,7 +835,10 @@ class LlamaAssocBackend:
 
     async def close(self) -> None:
         async with self._lock:
-            await self._discard_process(self._proc)
+            procs = list(self._procs.values())
+            self._procs.clear()
+            for proc in procs:
+                await self._stop_process(proc, graceful=True)
 
 
 class _ChildError(Exception):

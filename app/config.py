@@ -179,6 +179,7 @@ class Settings:
     llama_assoc_backbone: Path | None = None
     llama_assoc_sidecar: str = "-"
     llama_assoc_threads: int = 0
+    llama_assoc_max_resident_models: int = 2
     llama_assoc_max_body_bytes: int = 1048576
     llama_assoc_max_prompt_tokens: int = 8192
     llama_assoc_max_generate_tokens: int = 4096
@@ -408,6 +409,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         llama_assoc_backbone=llama_assoc["backbone"],
         llama_assoc_sidecar=llama_assoc["sidecar"],
         llama_assoc_threads=llama_assoc["threads"],
+        llama_assoc_max_resident_models=llama_assoc["max_resident_models"],
         llama_assoc_max_body_bytes=llama_assoc["max_body_bytes"],
         llama_assoc_max_prompt_tokens=llama_assoc["max_prompt_tokens"],
         llama_assoc_max_generate_tokens=llama_assoc["max_generate_tokens"],
@@ -549,6 +551,7 @@ def _load_llama_assoc_settings(env_map: dict[str, str]) -> dict[str, object]:
         "backbone": backbone,
         "sidecar": sidecar,
         "threads": parse_int("LLAMA_ASSOC_THREADS", 0, low=0, high=1024),
+        "max_resident_models": parse_int("LLAMA_ASSOC_MAX_RESIDENT_MODELS", 2, low=1, high=16),
         "max_body_bytes": parse_int("LLAMA_ASSOC_MAX_BODY_BYTES", 1048576, low=256),
         "max_prompt_tokens": parse_int("LLAMA_ASSOC_MAX_PROMPT_TOKENS", 8192, low=1, high=40960),
         "max_generate_tokens": parse_int("LLAMA_ASSOC_MAX_GENERATE_TOKENS", 4096, low=1, high=4096),

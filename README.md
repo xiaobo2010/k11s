@@ -225,9 +225,9 @@ OpenAI Python SDK 可将 `base_url` 设为 `https://gpu.example.com/v1/ollama/v1
 - `GET /v1/llama-assoc/models`：返回已配置模型列表（`id`、`title`、`subtitle`、`assoc`、`available`）。
 - `POST /v1/llama-assoc/chat`：文本 prompt 推理。请求字段 `model`、`prompt`，可选 `format`（`chat` 默认 / `raw`）、`think`（默认 `false`）、`generate`（默认 1024，上限 `LLAMA_ASSOC_MAX_GENERATE_TOKENS`）、`temperature`、`top_p`、`top_k`、`repeat_penalty`、`repeat_last_n`。以 `答案：` 结尾的 prompt 自动按 raw 处理；返回 `model`、`text`、`generated`、`generated_tokens`、`stopped`、`elapsed_ms`、`window_ms`、`path`、`trace`。
 - `POST /v1/llama-assoc/infer`：兼容旧版的纯 token ID 接口（`ids`、`generate`），行为不变。
-- 两个推理接口共用全局 FIFO GPU 租约（`kind="llama_assoc"`）与配额计费；同一时间只保留一个当前模型的常驻 `llama-assoc --server` 子进程，切换模型时自动重启。
+- 两个推理接口共用全局 FIFO GPU 租约（`kind="llama_assoc"`）与配额计费；请求仍在单进程锁下串行执行。`llama-assoc --server` 子进程按模型做 LRU 常驻缓存（`LLAMA_ASSOC_MAX_RESIDENT_MODELS`，默认 2），重复请求和 `--compare` 来回切换同一组模型时无需反复加载权重；超过上限时淘汰最久未用模型。
 
-CLI 位于 `cli/k11s.py`，自动选择后端：检测到本地资产时用本地 llama.cpp 子进程，否则连接远端 k11s 网关（`--backend auto|local|remote` 可强制）。
+CLI 位于 `cli/k11s.py`，自动选择后端：检测到本地资产时用本地 llama.cpp 子进程，否则连接远端 k11s 网关（`--backend auto|local|remote` 可强制）。本地和远端引擎共用统一的 `generate`/`prompt_tokens` 接口；远端模式复用 HTTP keep-alive 连接池，避免每次推理重复 TLS 握手。本地模式默认 `--threads 48`。
 
 ```bash
 k11s list
@@ -320,6 +320,7 @@ CLI 环境变量：`K11S_BACKEND`（`auto`）、`K11S_BASE_URL`（默认 `https:
 | `LLAMA_ASSOC_TOKENIZER` | 空 | `/v1/llama-assoc/chat` 使用的 `tokenizer.json` 绝对路径（需安装 `tokenizers`） |
 | `LLAMA_ASSOC_MODELS` | 空 | 多模型注册表 JSON：`{ "<id>": { "backbone": "<abs>", "sidecar": "<abs 或 ->", "title": "...", "subtitle": "..." } }` |
 | `LLAMA_ASSOC_THREADS` | `0` | 子进程 `--threads`；`0` 表示交给 llama.cpp 默认 |
+| `LLAMA_ASSOC_MAX_RESIDENT_MODELS` | `2` | LRU 常驻 `llama-assoc --server` 进程数上限（1..16）；单模型约 4 GiB（1.7B） |
 | `LLAMA_ASSOC_MAX_PROMPT_TOKENS` | `8192` | 单次 prompt token 上限 |
 | `LLAMA_ASSOC_MAX_GENERATE_TOKENS` | `4096` | 单次生成 token 上限（1..4096） |
 | `LLAMA_ASSOC_MAX_TOTAL_TOKENS` | `40960` | prompt 与生成 token 总上限 |

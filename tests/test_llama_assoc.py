@@ -719,6 +719,7 @@ def test_llama_assoc_invalid_config_when_disabled_is_ignored(
         "LLAMA_ASSOC_BACKBONE",
         "LLAMA_ASSOC_SIDECAR",
         "LLAMA_ASSOC_THREADS",
+        "LLAMA_ASSOC_MAX_RESIDENT_MODELS",
         "LLAMA_ASSOC_MAX_BODY_BYTES",
         "LLAMA_ASSOC_MAX_PROMPT_TOKENS",
         "LLAMA_ASSOC_MAX_GENERATE_TOKENS",
@@ -738,6 +739,7 @@ def test_llama_assoc_invalid_config_when_disabled_is_ignored(
                 "LLAMA_ASSOC_BACKBONE=relative/backbone.gguf",
                 "LLAMA_ASSOC_SIDECAR=relative/sidecar.gguf",
                 "LLAMA_ASSOC_THREADS=abc",
+                "LLAMA_ASSOC_MAX_RESIDENT_MODELS=bad",
                 "LLAMA_ASSOC_MAX_BODY_BYTES=nope",
                 "LLAMA_ASSOC_MAX_PROMPT_TOKENS=bad",
                 "LLAMA_ASSOC_MAX_GENERATE_TOKENS=bad",
@@ -756,6 +758,7 @@ def test_llama_assoc_invalid_config_when_disabled_is_ignored(
     assert cfg.llama_assoc_backbone is None
     assert cfg.llama_assoc_sidecar == "-"
     assert cfg.llama_assoc_threads == 0
+    assert cfg.llama_assoc_max_resident_models == 2
     assert cfg.llama_assoc_max_body_bytes == 1048576
     assert cfg.llama_assoc_tokenizer is None
     assert cfg.llama_assoc_models == {}
