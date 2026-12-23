@@ -24,6 +24,7 @@ from app.errors import register_exception_handlers
 from app.gpu import GpuArbiter
 from app.jobs import JobManager
 from app.routers import admin, blender, comfyui, containers, jobs, llama_assoc, ollama, public, sso, training
+from app.traffic import TrafficQuotaMiddleware
 from app.transfer import TransferService
 
 
@@ -220,6 +221,11 @@ def create_app(
 
     register_exception_handlers(application)
     application.add_middleware(BodySizeLimitMiddleware)
+    application.add_middleware(
+        TrafficQuotaMiddleware,
+        db=db,
+        now_fn=resolved_now_fn,
+    )
 
     application.mount(
         "/static",

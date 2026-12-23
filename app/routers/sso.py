@@ -42,6 +42,8 @@ router = APIRouter(prefix="/v1/sso", tags=["sso"])
 SELF_SERVICE_ALLOWED_SCOPES = ("blender", "comfyui", "ollama")
 _ADMIN_ONLY_CREATE_FIELDS = {
     "gpu_seconds_limit",
+    "traffic_bytes_limit",
+    "traffic_bytes_bonus",
     "max_call_seconds",
     "max_queue_wait_seconds",
     "max_upload_bytes",
@@ -99,6 +101,9 @@ def _apply_admin_key_patch(db: Database, key_id: str, body: SsoKeyPatchRequest) 
         scopes=list(body.scopes) if body.scopes is not None else None,
         gpu_seconds_limit=body.gpu_seconds_limit,
         clear_gpu_seconds_limit=body.clear_gpu_seconds_limit,
+        traffic_bytes_limit=body.traffic_bytes_limit,
+        traffic_bytes_bonus=body.traffic_bytes_bonus,
+        clear_traffic_bytes_limit=body.clear_traffic_bytes_limit,
         max_call_seconds=body.max_call_seconds,
         max_queue_wait_seconds=body.max_queue_wait_seconds,
         max_upload_bytes=body.max_upload_bytes,
@@ -128,6 +133,16 @@ def _build_quota_summary(keys: list[ApiKeyRecord]) -> dict[str, Any]:
     else:
         limit_total = sum(k.gpu_seconds_limit or 0 for k in non_revoked)
         remaining_total = sum(k.remaining_gpu_seconds() or 0 for k in non_revoked)
+    traffic_has_unlimited = any(k.traffic_bytes_limit is None for k in non_revoked)
+    traffic_used_total = sum(k.traffic_bytes_used for k in non_revoked)
+    if traffic_has_unlimited:
+        traffic_limit_total: int | None = None
+        traffic_remaining_total: int | None = None
+    else:
+        traffic_limit_total = sum(
+            (k.traffic_bytes_limit or 0) + max(0, k.traffic_bytes_bonus) for k in non_revoked
+        )
+        traffic_remaining_total = sum(k.remaining_traffic_bytes() or 0 for k in non_revoked)
     return {
         "key_count": len(keys),
         "non_revoked_key_count": len(non_revoked),
@@ -136,6 +151,10 @@ def _build_quota_summary(keys: list[ApiKeyRecord]) -> dict[str, Any]:
         "gpu_seconds_used_total": used_total,
         "gpu_seconds_remaining_total": remaining_total,
         "has_unlimited_key": has_unlimited,
+        "traffic_bytes_limit_total": traffic_limit_total,
+        "traffic_bytes_used_total": traffic_used_total,
+        "traffic_bytes_remaining_total": traffic_remaining_total,
+        "has_unlimited_traffic_key": traffic_has_unlimited,
     }
 
 
@@ -260,6 +279,7 @@ async def sso_me(
         },
         "quota_summary": _build_quota_summary(own_keys),
         "quota_reset": quota_reset,
+        "traffic_quota_reset": db.get_traffic_reset_status(now=request.app.state.now_fn()),
     }
 
 
@@ -315,7 +335,8 @@ async def sso_list_keys(
 
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return [k.to_key_out(next_quota_reset_at=next_reset) for k in keys]
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return [k.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset) for k in keys]
 
 
 @router.post("/keys/bind", response_model=KeyOut)
@@ -354,7 +375,8 @@ async def sso_bind_existing_key(
 
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return matched.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return matched.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.post("/keys", status_code=201, response_model=KeyCreateResponse)
@@ -380,6 +402,8 @@ async def sso_create_key(
         container_max_total = None
         container_max_cpu_cores = None
         container_max_memory_mib = None
+        traffic_bytes_limit = None
+        traffic_bytes_bonus = 0
     else:
         target_owner_id = body.owner_id if "owner_id" in body.model_fields_set else user.id
         _validate_target_owner(db, target_owner_id)
@@ -396,6 +420,12 @@ async def sso_create_key(
         container_max_total = body.container_max_total
         container_max_cpu_cores = body.container_max_cpu_cores
         container_max_memory_mib = body.container_max_memory_mib
+        traffic_bytes_limit = (
+            body.traffic_bytes_limit
+            if "traffic_bytes_limit" in body.model_fields_set
+            else None
+        )
+        traffic_bytes_bonus = body.traffic_bytes_bonus or 0
 
     plaintext, prefix, key_hash = generate_api_key()
     rec = db.create_key(
@@ -413,9 +443,12 @@ async def sso_create_key(
         container_max_total=container_max_total,
         container_max_cpu_cores=container_max_cpu_cores,
         container_max_memory_mib=container_max_memory_mib,
+        traffic_bytes_limit=traffic_bytes_limit,
+        traffic_bytes_bonus=traffic_bytes_bonus,
     )
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    out = rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    out = rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
     return KeyCreateResponse(**out.model_dump(), api_key=plaintext)
 
 
@@ -429,7 +462,8 @@ async def sso_get_key(
     rec = _get_accessible_key(db, key_id, user)
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.patch("/keys/{key_id}", response_model=KeyOut)
@@ -452,7 +486,8 @@ async def sso_patch_key(
 
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return updated.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return updated.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.post("/keys/{key_id}/revoke")
@@ -468,8 +503,9 @@ async def sso_revoke_key(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
     return {
-        "key": rec.to_key_out(next_quota_reset_at=next_reset).model_dump(),
+        "key": rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset).model_dump(),
         "canceled_queued_jobs": canceled_queued_jobs,
     }
 
@@ -486,7 +522,8 @@ async def sso_reset_key_usage(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.post("/keys/{key_id}/owner", response_model=KeyOut)
@@ -503,7 +540,8 @@ async def sso_bind_key_owner(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.get("/jobs")
@@ -643,7 +681,8 @@ async def sso_admin_list_keys(
 ) -> list[KeyOut]:
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return [k.to_key_out(next_quota_reset_at=next_reset) for k in db.list_keys(owner_id=owner_id)]
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return [k.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset) for k in db.list_keys(owner_id=owner_id)]
 
 
 @router.post("/admin/keys", status_code=201, response_model=KeyCreateResponse)
@@ -669,7 +708,8 @@ async def sso_admin_create_key(
         owner_id=body.owner_id,
     )
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    out = rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    out = rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
     return KeyCreateResponse(**out.model_dump(), api_key=plaintext)
 
 
@@ -684,7 +724,8 @@ async def sso_admin_patch_key(
     rec = _apply_admin_key_patch(db, key_id, body)
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.post("/admin/keys/{key_id}/revoke")
@@ -699,8 +740,9 @@ async def sso_admin_revoke_key(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
     return {
-        "key": rec.to_key_out(next_quota_reset_at=next_reset).model_dump(),
+        "key": rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset).model_dump(),
         "canceled_queued_jobs": canceled_queued_jobs,
     }
 
@@ -717,7 +759,8 @@ async def sso_admin_reset_key_usage(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.post("/admin/keys/{key_id}/owner", response_model=KeyOut)
@@ -734,7 +777,8 @@ async def sso_admin_bind_key_owner(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.get("/admin/jobs")

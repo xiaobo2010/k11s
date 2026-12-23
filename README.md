@@ -145,7 +145,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 
 ### 查询自身配额与能力
 
-`GET /v1/me` 及 `/v1/admin/keys`（含创建、更新、查询、列表）均返回只读字段 `next_quota_reset_at`（UTC ISO 时间或禁用时为 `null`）。`GET /v1/admin/status` 额外返回 `quota_reset` 对象，包含 `last_quota_reset_at`、`next_quota_reset_at`、`interval_days` 与 `pending`（到期但因 GPU 占用等待时为 `true`，禁用时为 `false`）。
+`GET /v1/me` 及 `/v1/admin/keys`（含创建、更新、查询、列表）均返回只读字段 `next_quota_reset_at`（UTC ISO 时间或禁用时为 `null`）与流量配额字段：`traffic_bytes_limit`（每月基础上限，`null` 表示不限）、`traffic_bytes_bonus`（当月额外配额，按 UTC 自然月重置清零）、`traffic_bytes_used`（当月进站 + 出站字节数）、`traffic_ingress_bytes`、`traffic_egress_bytes`、`traffic_bytes_remaining` 与 `next_traffic_reset_at`。`GET /v1/admin/status` 额外返回 `quota_reset` 对象（`last_quota_reset_at`、`next_quota_reset_at`、`interval_days` 与 `pending`，到期但因 GPU 占用等待时为 `true`，禁用时为 `false`）以及 `traffic_quota_reset`（当前 UTC 月份 `month` 与 `next_reset_at`）。
 
 ```bash
 curl -sS https://gpu.example.com/v1/me \
@@ -258,6 +258,7 @@ CLI 环境变量：`K11S_BACKEND`（`auto`）、`K11S_BASE_URL`（默认 `https:
 | `400` | `invalid_request` / `invalid_timeout` / `invalid_archive` / `archive_disabled` | 非法文件名、空文件、JSON 格式错误、无效超时值、归档损坏/不安全/含多个同级 `.blend`，或关闭压缩功能后上传归档 |
 | `401` | `unauthorized` / `key_revoked` | 缺少 Token、格式错误、Key 不存在或已吊销 |
 | `402` | `quota_exceeded` | GPU 配额已耗尽或剩余不足 1 秒 |
+| `429` | `traffic_quota_exceeded` | 当月流量配额（进站 + 出站）已耗尽或请求 `Content-Length` 超出剩余额度，附带 `Retry-After`（距离下月重置的秒数） |
 | `403` | `forbidden` / `insufficient_scope` / `key_disabled` | 缺少对应 scope、访问他人任务、Key 已禁用或调用 Ollama 禁止路径 |
 | `404` | `not_found` | 任务、Key 或产物文件不存在 |
 | `409` | `conflict` | 任务已处于终态，无法取消 |
@@ -288,7 +289,12 @@ CLI 环境变量：`K11S_BACKEND`（`auto`）、`K11S_BASE_URL`（默认 `https:
    - 重置锚点 `last_quota_reset_at`（UTC ISO）持久化在 SQLite `meta` 表中。首次新建数据库初始化时写入当前时间且不立刻清零；网关重启后按持久化锚点判断是否已到 `last_quota_reset_at + interval_days`，若已到期（即使跨越多个周期）在启动后执行一次重置并将锚点推进到当前执行时间，避免重启漏重置或重复重置。
    - 当 `QUOTA_RESET_INTERVAL_DAYS <= 0` 时禁用自动重置，不更新锚点、不执行清零，所有 Key 与状态接口返回的 `next_quota_reset_at` 均为 `null`；若之后重新启用且库中尚无锚点，首次运行时补写当前时间为锚点而不清零。
    - 到期检查时若 GPU 租约正被占用或排队中（`arbiter.is_busy`），本次自动重置会延后到下一次空闲检查时执行（期间 `pending=true`），避免跨重置点执行的任务把整段耗时错误计入新周期；若在非占用窗口极短时间内存在即将释放的计费租约，释放时的 `add_key_gpu_usage` 计入新周期。
-   - 手动调用 `POST /v1/admin/keys/{id}/reset-usage` 仅清零指定 Key 的 `gpu_seconds_used`，不影响全局 `last_quota_reset_at`；自动重置也不会删除历史 `usage_events` 明细。
+   - 手动调用 `POST /v1/admin/keys/{id}/reset-usage` 清零指定 Key 的 `gpu_seconds_used` 以及当月流量统计（`traffic_bytes_used`、`traffic_ingress_bytes`、`traffic_egress_bytes`），不清除流量上限/当月额外配额，不影响全局 `last_quota_reset_at`；自动重置也不会删除历史 `usage_events` 明细。
+6. 流量配额（按 API Key、按月）：
+   - 网关对带有效 Bearer API Key 的 HTTP 请求统计真实传输的请求体字节（进站）与响应体字节（出站），两者合计写入 `traffic_bytes_used`，同时分别记录 `traffic_ingress_bytes`、`traffic_egress_bytes`；未认证请求、SSO 控制台请求与本地回环代理流量不归入任何 Key。流式响应/中断请求按实际收发字节结算。
+   - 每个 Key 的生效上限为 `traffic_bytes_limit + traffic_bytes_bonus`（`traffic_bytes_limit=null` 表示不限）；`traffic_bytes_bonus` 用于临时追加当月额度，UTC 自然月切换时自动清零，基础上限 `traffic_bytes_limit` 保持不变。
+   - 额度耗尽或请求 `Content-Length` 大于剩余额度时返回 `429`（`error.code: traffic_quota_exceeded`，带 `Retry-After`）；`/v1/me` 仍可访问用于查询用量，但同样计入流量。配额在请求边界检查，已开始的请求/流会完整结束并在结束后记账，因此单次请求可能小幅超出剩余额度。
+   - 月度锚点 `traffic_quota_month`（UTC `YYYY-MM`）持久化在 SQLite `meta` 表；网关启动及每个 HTTP 请求处理前会自动检测并清零所有 Key 的 `traffic_bytes_used`、`traffic_ingress_bytes`、`traffic_egress_bytes` 与 `traffic_bytes_bonus`。管理接口 `PATCH /v1/admin/keys/{id}` 支持设置 `traffic_bytes_limit`、`traffic_bytes_bonus` 或 `clear_traffic_bytes_limit=true`。
 
 ## 配置说明
 

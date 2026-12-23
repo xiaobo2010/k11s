@@ -474,6 +474,9 @@
       .map((k) => {
         const rem = k.gpu_seconds_remaining === null ? "不限" : `${k.gpu_seconds_remaining} s`;
         const lim = k.gpu_seconds_limit === null ? "不限" : `${k.gpu_seconds_limit} s`;
+        const trUsed = k.traffic_bytes_used == null ? "0 B" : fmtBytes(k.traffic_bytes_used);
+        const trLim = k.traffic_bytes_limit == null ? "不限" : fmtBytes((k.traffic_bytes_limit || 0) + (k.traffic_bytes_bonus || 0));
+        const trRem = k.traffic_bytes_remaining == null ? "不限" : fmtBytes(k.traffic_bytes_remaining);
         const disabledAttr = k.revoked_at ? "disabled" : "";
         return `
           <tr>
@@ -486,6 +489,7 @@
             <td>
               <div>已用 ${esc(k.gpu_seconds_used)} s / 上限 ${esc(lim)}</div>
               <div class="muted small">剩余 ${esc(rem)}</div>
+              <div class="muted small">流量 ${esc(trUsed)} / ${esc(trLim)}（剩余 ${esc(trRem)}）</div>
             </td>
             <td class="small">
               <div>单次 ${esc(k.max_call_seconds)} s</div>
@@ -1192,6 +1196,9 @@
       .map((k) => {
         const rem = k.gpu_seconds_remaining === null ? "不限" : `${k.gpu_seconds_remaining} s`;
         const lim = k.gpu_seconds_limit === null ? "不限" : `${k.gpu_seconds_limit} s`;
+        const trUsed = k.traffic_bytes_used == null ? "0 B" : fmtBytes(k.traffic_bytes_used);
+        const trLim = k.traffic_bytes_limit == null ? "不限" : fmtBytes((k.traffic_bytes_limit || 0) + (k.traffic_bytes_bonus || 0));
+        const trRem = k.traffic_bytes_remaining == null ? "不限" : fmtBytes(k.traffic_bytes_remaining);
         const revoked = Boolean(k.revoked_at);
         return `
           <tr>
@@ -1206,6 +1213,7 @@
             <td class="small">
               <div>已用 ${esc(k.gpu_seconds_used)} s / 上限 ${esc(lim)}</div>
               <div class="muted">剩余 ${esc(rem)}</div>
+              <div class="muted">流量 ${esc(trUsed)} / ${esc(trLim)}（剩余 ${esc(trRem)}）</div>
               <div class="muted">单次 ${esc(k.max_call_seconds)}s · 排队 ${esc(k.max_queue_wait_seconds)}s · 上传 ${esc(fmtBytes(k.max_upload_bytes))}</div>
             </td>
             <td class="small">
@@ -1537,6 +1545,10 @@
     $("edit-key-limit").value = key.gpu_seconds_limit === null ? "" : String(key.gpu_seconds_limit);
     $("edit-key-unlimited").checked = key.gpu_seconds_limit === null;
     $("edit-key-limit").disabled = key.gpu_seconds_limit === null;
+    $("edit-key-traffic-limit").value = key.traffic_bytes_limit == null ? "" : String(key.traffic_bytes_limit);
+    $("edit-key-traffic-unlimited").checked = key.traffic_bytes_limit == null;
+    $("edit-key-traffic-limit").disabled = key.traffic_bytes_limit == null;
+    $("edit-key-traffic-bonus").value = String(key.traffic_bytes_bonus || 0);
     $("edit-key-max-call").value = String(key.max_call_seconds);
     $("edit-key-max-wait").value = String(key.max_queue_wait_seconds);
     $("edit-key-max-upload").value = String(key.max_upload_bytes);
@@ -1933,6 +1945,10 @@
       };
       const limRaw = $("adm-key-limit").value.trim();
       if (limRaw !== "") payload.gpu_seconds_limit = Number(limRaw);
+      const trafficLimRaw = $("adm-key-traffic-limit").value.trim();
+      if (trafficLimRaw !== "") payload.traffic_bytes_limit = Number(trafficLimRaw);
+      const trafficBonusRaw = $("adm-key-traffic-bonus").value.trim();
+      if (trafficBonusRaw !== "") payload.traffic_bytes_bonus = Number(trafficBonusRaw);
       const maxCallRaw = $("adm-key-max-call").value.trim();
       if (maxCallRaw !== "") payload.max_call_seconds = Number(maxCallRaw);
       const maxWaitRaw = $("adm-key-max-wait").value.trim();
@@ -1968,6 +1984,9 @@
       const ownerVal = $("edit-key-owner").value;
       const unlimited = $("edit-key-unlimited").checked;
       const limRaw = $("edit-key-limit").value.trim();
+      const trafficUnlimited = $("edit-key-traffic-unlimited").checked;
+      const trafficLimRaw = $("edit-key-traffic-limit").value.trim();
+      const trafficBonusRaw = $("edit-key-traffic-bonus").value.trim();
 
       const payload = {
         name: $("edit-key-name").value.trim(),
@@ -1980,9 +1999,16 @@
         owner_id: ownerVal || null,
         clear_owner: !ownerVal,
         clear_gpu_seconds_limit: unlimited,
+        clear_traffic_bytes_limit: trafficUnlimited,
       };
       if (!unlimited && limRaw !== "") {
         payload.gpu_seconds_limit = Number(limRaw);
+      }
+      if (!trafficUnlimited && trafficLimRaw !== "") {
+        payload.traffic_bytes_limit = Number(trafficLimRaw);
+      }
+      if (trafficBonusRaw !== "") {
+        payload.traffic_bytes_bonus = Number(trafficBonusRaw);
       }
 
       try {
@@ -2000,6 +2026,9 @@
 
     $("edit-key-unlimited").addEventListener("change", (ev) => {
       $("edit-key-limit").disabled = ev.currentTarget.checked;
+    });
+    $("edit-key-traffic-unlimited").addEventListener("change", (ev) => {
+      $("edit-key-traffic-limit").disabled = ev.currentTarget.checked;
     });
 
     onSubmit("optional-bind-key-form", async (ev) => {

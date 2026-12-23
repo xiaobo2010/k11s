@@ -452,6 +452,14 @@ api_key: gpuk_xxx</pre>
               <input id="adm-key-limit" name="gpu_seconds_limit" type="number" min="0" placeholder="不限" />
             </div>
             <div class="field">
+              <label for="adm-key-traffic-limit">每月流量上限 (字节，留空不限)</label>
+              <input id="adm-key-traffic-limit" name="traffic_bytes_limit" type="number" min="0" placeholder="不限" />
+            </div>
+            <div class="field">
+              <label for="adm-key-traffic-bonus">当月额外流量 (字节)</label>
+              <input id="adm-key-traffic-bonus" name="traffic_bytes_bonus" type="number" min="0" placeholder="0" />
+            </div>
+            <div class="field">
               <label for="adm-key-max-call">单次上限 (秒)</label>
               <input id="adm-key-max-call" name="max_call_seconds" type="number" min="1" max="86400" placeholder="默认 1800" />
             </div>
@@ -642,6 +650,19 @@ api_key: gpuk_xxx</pre>
           <div class="field form-actions-end">
             <label class="check-label"><input id="edit-key-unlimited" type="checkbox" /> 设为不限配额</label>
           </div>
+        </div>
+        <div class="form-row-2">
+          <div class="field">
+            <label for="edit-key-traffic-limit">每月流量上限 (字节)</label>
+            <input id="edit-key-traffic-limit" type="number" min="0" placeholder="留空不改" />
+          </div>
+          <div class="field form-actions-end">
+            <label class="check-label"><input id="edit-key-traffic-unlimited" type="checkbox" /> 设为不限流量</label>
+          </div>
+        </div>
+        <div class="field">
+          <label for="edit-key-traffic-bonus">当月额外流量 (字节，月重置清零)</label>
+          <input id="edit-key-traffic-bonus" type="number" min="0" placeholder="0" />
         </div>
         <div class="form-row-2">
           <div class="field">

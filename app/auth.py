@@ -13,6 +13,22 @@ def get_db(request: Request) -> Database:
     return request.app.state.db
 
 
+def resolve_api_key(db: Database, authorization: str | None) -> ApiKeyRecord | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    parsed = parse_api_key_token(parts[1])
+    if parsed is None:
+        return None
+    prefix, candidate_token = parsed
+    for row in db.get_keys_by_prefix(prefix):
+        if verify_api_key_hash(candidate_token, row.key_hash):
+            return row
+    return None
+
+
 async def get_current_key(
     request: Request,
     authorization: str | None = Header(default=None),
@@ -30,12 +46,16 @@ async def get_current_key(
         raise GatewayError(401, "unauthorized", "无效的 API Key 格式")
 
     prefix, candidate_token = parsed
-    candidates = db.get_keys_by_prefix(prefix)
     matched: ApiKeyRecord | None = None
-    for row in candidates:
-        if verify_api_key_hash(candidate_token, row.key_hash):
-            matched = row
-            break
+    cached = request.scope.get("state", {}).get("api_key_record")
+    if isinstance(cached, ApiKeyRecord) and cached.key_prefix == prefix:
+        matched = cached
+    else:
+        candidates = db.get_keys_by_prefix(prefix)
+        for row in candidates:
+            if verify_api_key_hash(candidate_token, row.key_hash):
+                matched = row
+                break
 
     if matched is None:
         raise GatewayError(401, "unauthorized", "无效的 API Key")

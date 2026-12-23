@@ -38,7 +38,11 @@ async def list_keys(
 ) -> list[KeyOut]:
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return [k.to_key_out(next_quota_reset_at=next_reset) for k in db.list_keys()]
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return [
+        k.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
+        for k in db.list_keys()
+    ]
 
 
 @router.post("/keys", status_code=201, response_model=KeyCreateResponse)
@@ -56,6 +60,8 @@ async def create_key(
         key_hash=key_hash,
         scopes=list(body.scopes),
         gpu_seconds_limit=body.gpu_seconds_limit,
+        traffic_bytes_limit=body.traffic_bytes_limit,
+        traffic_bytes_bonus=body.traffic_bytes_bonus or 0,
         max_call_seconds=body.max_call_seconds or settings.default_max_call_seconds,
         max_queue_wait_seconds=body.max_queue_wait_seconds or settings.default_max_queue_wait_seconds,
         max_upload_bytes=body.max_upload_bytes or settings.default_max_upload_bytes,
@@ -66,7 +72,8 @@ async def create_key(
         notes=body.notes,
     )
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    out = rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    out = rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
     return KeyCreateResponse(**out.model_dump(), api_key=plaintext)
 
 
@@ -82,7 +89,8 @@ async def get_key(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.patch("/keys/{key_id}", response_model=KeyOut)
@@ -99,6 +107,9 @@ async def patch_key(
         scopes=list(body.scopes) if body.scopes is not None else None,
         gpu_seconds_limit=body.gpu_seconds_limit,
         clear_gpu_seconds_limit=body.clear_gpu_seconds_limit,
+        traffic_bytes_limit=body.traffic_bytes_limit,
+        traffic_bytes_bonus=body.traffic_bytes_bonus,
+        clear_traffic_bytes_limit=body.clear_traffic_bytes_limit,
         max_call_seconds=body.max_call_seconds,
         max_queue_wait_seconds=body.max_queue_wait_seconds,
         max_upload_bytes=body.max_upload_bytes,
@@ -114,7 +125,8 @@ async def patch_key(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.post("/keys/{key_id}/revoke")
@@ -129,8 +141,12 @@ async def revoke_key(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
     return {
-        "key": rec.to_key_out(next_quota_reset_at=next_reset).model_dump(),
+        "key": rec.to_key_out(
+            next_quota_reset_at=next_reset,
+            next_traffic_reset_at=next_traffic_reset,
+        ).model_dump(),
         "canceled_queued_jobs": canceled_queued_jobs,
     }
 
@@ -147,7 +163,8 @@ async def reset_key_usage(
         raise GatewayError(404, "not_found", "API Key 不存在")
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return rec.to_key_out(next_quota_reset_at=next_reset)
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return rec.to_key_out(next_quota_reset_at=next_reset, next_traffic_reset_at=next_traffic_reset)
 
 
 @router.get("/jobs")
@@ -209,6 +226,7 @@ async def admin_status(
         "gpus": gpu_stats,
         "usage": usage_summary,
         "quota_reset": quota_reset,
+        "traffic_quota_reset": db.get_traffic_reset_status(now=request.app.state.now_fn()),
     }
 
 

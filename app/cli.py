@@ -52,6 +52,10 @@ def cmd_create_key(args: argparse.Namespace) -> int:
         raise SystemExit("--max-upload-bytes 不能小于 1024")
     if args.gpu_seconds_limit is not None and args.gpu_seconds_limit < 0:
         raise SystemExit("--gpu-seconds-limit 不能小于 0")
+    if args.traffic_bytes_limit is not None and args.traffic_bytes_limit < 0:
+        raise SystemExit("--traffic-bytes-limit 不能小于 0")
+    if args.traffic_bytes_bonus is not None and args.traffic_bytes_bonus < 0:
+        raise SystemExit("--traffic-bytes-bonus 不能小于 0")
 
     plaintext, prefix, key_hash = generate_api_key()
     db = Database(settings.db_path)
@@ -63,16 +67,22 @@ def cmd_create_key(args: argparse.Namespace) -> int:
             key_hash=key_hash,
             scopes=scopes,
             gpu_seconds_limit=args.gpu_seconds_limit,
+            traffic_bytes_limit=args.traffic_bytes_limit,
+            traffic_bytes_bonus=args.traffic_bytes_bonus or 0,
             max_call_seconds=args.max_call_seconds or settings.default_max_call_seconds,
             max_queue_wait_seconds=args.max_queue_wait_seconds or settings.default_max_queue_wait_seconds,
             max_upload_bytes=args.max_upload_bytes or settings.default_max_upload_bytes,
             notes=args.notes or "",
         )
         next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
+        next_traffic_reset = db.get_next_traffic_reset_at()
     finally:
         db.close()
 
-    meta = rec.to_key_out(next_quota_reset_at=next_reset).model_dump()
+    meta = rec.to_key_out(
+        next_quota_reset_at=next_reset,
+        next_traffic_reset_at=next_traffic_reset,
+    ).model_dump()
     if args.output_file:
         out_path = Path(args.output_file)
         write_secret_file(out_path, f"{plaintext}\n")
@@ -90,7 +100,14 @@ def cmd_list_keys() -> int:
     try:
         db.init_schema(seed_quota_anchor=(settings.quota_reset_interval_days > 0))
         next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-        keys = [k.to_key_out(next_quota_reset_at=next_reset).model_dump() for k in db.list_keys()]
+        next_traffic_reset = db.get_next_traffic_reset_at()
+        keys = [
+            k.to_key_out(
+                next_quota_reset_at=next_reset,
+                next_traffic_reset_at=next_traffic_reset,
+            ).model_dump()
+            for k in db.list_keys()
+        ]
     finally:
         db.close()
     print(json.dumps(keys, ensure_ascii=False, indent=2))
@@ -104,6 +121,7 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         db.init_schema(seed_quota_anchor=(settings.quota_reset_interval_days > 0))
         rec, canceled_count = db.revoke_key(args.id)
         next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
+        next_traffic_reset = db.get_next_traffic_reset_at()
     finally:
         db.close()
     if rec is None:
@@ -112,7 +130,10 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
     print(
         json.dumps(
             {
-                "key": rec.to_key_out(next_quota_reset_at=next_reset).model_dump(),
+                "key": rec.to_key_out(
+                    next_quota_reset_at=next_reset,
+                    next_traffic_reset_at=next_traffic_reset,
+                ).model_dump(),
                 "canceled_queued_jobs": canceled_count,
             },
             ensure_ascii=False,
@@ -133,6 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
     ck.add_argument("--scopes", default="", help="逗号分隔权限: blender,comfyui,ollama,admin")
     ck.add_argument("--admin", action="store_true", help="授予 admin 全权")
     ck.add_argument("--gpu-seconds-limit", type=int, default=None, help="累计 GPU 配额秒数 (留空不限)")
+    ck.add_argument("--traffic-bytes-limit", type=int, default=None, help="每月流量配额字节数 (留空不限)")
+    ck.add_argument("--traffic-bytes-bonus", type=int, default=None, help="当月额外流量配额字节数")
     ck.add_argument("--max-call-seconds", type=int, default=None, help="单次调用超时上限 (秒)")
     ck.add_argument("--max-queue-wait-seconds", type=int, default=None, help="队列等待超时 (秒)")
     ck.add_argument("--max-upload-bytes", type=int, default=None, help="单次上传大小上限 (字节)")

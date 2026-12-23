@@ -53,6 +53,19 @@ def parse_iso(ts: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def traffic_month_key(dt: datetime | None = None) -> str:
+    return _normalize_utc(dt).strftime("%Y-%m")
+
+
+def next_month_start_iso(dt: datetime | None = None) -> str:
+    current = _normalize_utc(dt)
+    if current.month == 12:
+        next_dt = datetime(current.year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        next_dt = datetime(current.year, current.month + 1, 1, tzinfo=timezone.utc)
+    return utc_now_iso(next_dt)
+
+
 @dataclass(frozen=True)
 class QuotaResetResult:
     reset_performed: bool
@@ -112,6 +125,11 @@ class ApiKeyRecord:
     container_max_total: int | None = None
     container_max_cpu_cores: float | None = None
     container_max_memory_mib: int | None = None
+    traffic_bytes_limit: int | None = None
+    traffic_bytes_bonus: int = 0
+    traffic_bytes_used: int = 0
+    traffic_ingress_bytes: int = 0
+    traffic_egress_bytes: int = 0
 
     @property
     def is_revoked(self) -> bool:
@@ -125,6 +143,17 @@ class ApiKeyRecord:
             return None
         return max(0, self.gpu_seconds_limit - self.gpu_seconds_used)
 
+    def traffic_effective_limit(self) -> int | None:
+        if self.traffic_bytes_limit is None:
+            return None
+        return self.traffic_bytes_limit + max(0, self.traffic_bytes_bonus)
+
+    def remaining_traffic_bytes(self) -> int | None:
+        effective = self.traffic_effective_limit()
+        if effective is None:
+            return None
+        return max(0, effective - self.traffic_bytes_used)
+
     def to_owner_out(self) -> KeyOwnerOut | None:
         if self.owner_id is None:
             return None
@@ -135,7 +164,11 @@ class ApiKeyRecord:
             name=self.owner_name or "",
         )
 
-    def to_key_out(self, next_quota_reset_at: str | None = None) -> KeyOut:
+    def to_key_out(
+        self,
+        next_quota_reset_at: str | None = None,
+        next_traffic_reset_at: str | None = None,
+    ) -> KeyOut:
         return KeyOut(
             id=self.id,
             name=self.name,
@@ -144,6 +177,12 @@ class ApiKeyRecord:
             gpu_seconds_limit=self.gpu_seconds_limit,
             gpu_seconds_used=self.gpu_seconds_used,
             gpu_seconds_remaining=self.remaining_gpu_seconds(),
+            traffic_bytes_limit=self.traffic_bytes_limit,
+            traffic_bytes_bonus=self.traffic_bytes_bonus,
+            traffic_bytes_used=self.traffic_bytes_used,
+            traffic_ingress_bytes=self.traffic_ingress_bytes,
+            traffic_egress_bytes=self.traffic_egress_bytes,
+            traffic_bytes_remaining=self.remaining_traffic_bytes(),
             max_call_seconds=self.max_call_seconds,
             max_queue_wait_seconds=self.max_queue_wait_seconds,
             max_upload_bytes=self.max_upload_bytes,
@@ -157,11 +196,16 @@ class ApiKeyRecord:
             enabled=self.enabled,
             notes=self.notes,
             next_quota_reset_at=next_quota_reset_at,
+            next_traffic_reset_at=next_traffic_reset_at,
             owner_id=self.owner_id,
             owner=self.to_owner_out(),
         )
 
-    def to_me_response(self, next_quota_reset_at: str | None = None) -> MeResponse:
+    def to_me_response(
+        self,
+        next_quota_reset_at: str | None = None,
+        next_traffic_reset_at: str | None = None,
+    ) -> MeResponse:
         return MeResponse(
             id=self.id,
             name=self.name,
@@ -170,6 +214,12 @@ class ApiKeyRecord:
             gpu_seconds_limit=self.gpu_seconds_limit,
             gpu_seconds_used=self.gpu_seconds_used,
             gpu_seconds_remaining=self.remaining_gpu_seconds(),
+            traffic_bytes_limit=self.traffic_bytes_limit,
+            traffic_bytes_bonus=self.traffic_bytes_bonus,
+            traffic_bytes_used=self.traffic_bytes_used,
+            traffic_ingress_bytes=self.traffic_ingress_bytes,
+            traffic_egress_bytes=self.traffic_egress_bytes,
+            traffic_bytes_remaining=self.remaining_traffic_bytes(),
             max_call_seconds=self.max_call_seconds,
             max_queue_wait_seconds=self.max_queue_wait_seconds,
             max_upload_bytes=self.max_upload_bytes,
@@ -181,6 +231,7 @@ class ApiKeyRecord:
             last_used_at=self.last_used_at,
             enabled=self.enabled,
             next_quota_reset_at=next_quota_reset_at,
+            next_traffic_reset_at=next_traffic_reset_at,
             owner_id=self.owner_id,
             owner=self.to_owner_out(),
         )
@@ -282,6 +333,11 @@ def _row_to_key(row: sqlite3.Row) -> ApiKeyRecord:
         container_max_total=row["container_max_total"] if "container_max_total" in keys else None,
         container_max_cpu_cores=row["container_max_cpu_cores"] if "container_max_cpu_cores" in keys else None,
         container_max_memory_mib=row["container_max_memory_mib"] if "container_max_memory_mib" in keys else None,
+        traffic_bytes_limit=row["traffic_bytes_limit"] if "traffic_bytes_limit" in keys else None,
+        traffic_bytes_bonus=int(row["traffic_bytes_bonus"]) if "traffic_bytes_bonus" in keys else 0,
+        traffic_bytes_used=int(row["traffic_bytes_used"]) if "traffic_bytes_used" in keys else 0,
+        traffic_ingress_bytes=int(row["traffic_ingress_bytes"]) if "traffic_ingress_bytes" in keys else 0,
+        traffic_egress_bytes=int(row["traffic_egress_bytes"]) if "traffic_egress_bytes" in keys else 0,
     )
 
 
@@ -636,7 +692,12 @@ class Database:
                         container_max_running INTEGER NULL,
                         container_max_total INTEGER NULL,
                         container_max_cpu_cores REAL NULL,
-                        container_max_memory_mib INTEGER NULL
+                        container_max_memory_mib INTEGER NULL,
+                        traffic_bytes_limit INTEGER NULL,
+                        traffic_bytes_bonus INTEGER NOT NULL DEFAULT 0,
+                        traffic_bytes_used INTEGER NOT NULL DEFAULT 0,
+                        traffic_ingress_bytes INTEGER NOT NULL DEFAULT 0,
+                        traffic_egress_bytes INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(key_prefix);
 
@@ -820,6 +881,11 @@ class Database:
                     ("container_max_total", "INTEGER NULL"),
                     ("container_max_cpu_cores", "REAL NULL"),
                     ("container_max_memory_mib", "INTEGER NULL"),
+                    ("traffic_bytes_limit", "INTEGER NULL"),
+                    ("traffic_bytes_bonus", "INTEGER NOT NULL DEFAULT 0"),
+                    ("traffic_bytes_used", "INTEGER NOT NULL DEFAULT 0"),
+                    ("traffic_ingress_bytes", "INTEGER NOT NULL DEFAULT 0"),
+                    ("traffic_egress_bytes", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if key_col not in cols:
                         conn.execute(f"ALTER TABLE api_keys ADD COLUMN {key_col} {key_type}")
@@ -849,6 +915,10 @@ class Database:
                         "INSERT OR IGNORE INTO meta (key, value) VALUES ('last_quota_reset_at', ?)",
                         (utc_now_iso(now),),
                     )
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('traffic_quota_month', ?)",
+                    (traffic_month_key(now),),
+                )
 
     def upsert_sso_user(
         self,
@@ -939,6 +1009,8 @@ class Database:
         container_max_total: int | None = None,
         container_max_cpu_cores: float | None = None,
         container_max_memory_mib: int | None = None,
+        traffic_bytes_limit: int | None = None,
+        traffic_bytes_bonus: int = 0,
     ) -> ApiKeyRecord:
         key_id = f"key_{uuid.uuid4().hex[:16]}"
         now = utc_now_iso()
@@ -953,8 +1025,9 @@ class Database:
                         max_call_seconds, max_queue_wait_seconds, max_upload_bytes,
                         created_at, last_used_at, revoked_at, enabled, notes, owner_id,
                         container_max_running, container_max_total,
-                        container_max_cpu_cores, container_max_memory_mib
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?)
+                        container_max_cpu_cores, container_max_memory_mib,
+                        traffic_bytes_limit, traffic_bytes_bonus
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         key_id,
@@ -973,6 +1046,8 @@ class Database:
                         container_max_total,
                         container_max_cpu_cores,
                         container_max_memory_mib,
+                        traffic_bytes_limit,
+                        traffic_bytes_bonus,
                     ),
                 )
             row = conn.execute(f"{_KEY_SELECT} WHERE k.id = ?", (key_id,)).fetchone()
@@ -1023,6 +1098,9 @@ class Database:
         container_max_cpu_cores: float | None = None,
         container_max_memory_mib: int | None = None,
         clear_container_quota: bool = False,
+        traffic_bytes_limit: int | None = None,
+        traffic_bytes_bonus: int | None = None,
+        clear_traffic_bytes_limit: bool = False,
     ) -> ApiKeyRecord | None:
         with self._lock:
             conn = self._get_conn()
@@ -1043,6 +1121,14 @@ class Database:
             elif gpu_seconds_limit is not None:
                 sets.append("gpu_seconds_limit = ?")
                 params.append(gpu_seconds_limit)
+            if clear_traffic_bytes_limit:
+                sets.append("traffic_bytes_limit = NULL")
+            elif traffic_bytes_limit is not None:
+                sets.append("traffic_bytes_limit = ?")
+                params.append(traffic_bytes_limit)
+            if traffic_bytes_bonus is not None:
+                sets.append("traffic_bytes_bonus = ?")
+                params.append(traffic_bytes_bonus)
             if max_call_seconds is not None:
                 sets.append("max_call_seconds = ?")
                 params.append(max_call_seconds)
@@ -1122,7 +1208,17 @@ class Database:
             if self.get_key_by_id(key_id) is None:
                 return None
             with conn:
-                conn.execute("UPDATE api_keys SET gpu_seconds_used = 0 WHERE id = ?", (key_id,))
+                conn.execute(
+                    """
+                    UPDATE api_keys
+                    SET gpu_seconds_used = 0,
+                        traffic_bytes_used = 0,
+                        traffic_ingress_bytes = 0,
+                        traffic_egress_bytes = 0
+                    WHERE id = ?
+                    """,
+                    (key_id,),
+                )
             return self.get_key_by_id(key_id)
 
     def touch_key_last_used(self, key_id: str) -> None:
@@ -1142,6 +1238,78 @@ class Database:
                     "UPDATE api_keys SET gpu_seconds_used = gpu_seconds_used + ? WHERE id = ?",
                     (gpu_seconds, key_id),
                 )
+
+    def ensure_traffic_period(self, now: datetime | None = None) -> bool:
+        current_month = traffic_month_key(now)
+        with self._lock:
+            conn = self._get_conn()
+            stored = self.get_meta("traffic_quota_month")
+            if stored == current_month:
+                return False
+            if stored is None:
+                with conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO meta (key, value) VALUES ('traffic_quota_month', ?)",
+                        (current_month,),
+                    )
+                return False
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE api_keys
+                    SET traffic_bytes_used = 0,
+                        traffic_ingress_bytes = 0,
+                        traffic_egress_bytes = 0,
+                        traffic_bytes_bonus = 0
+                    WHERE traffic_bytes_used != 0
+                       OR traffic_ingress_bytes != 0
+                       OR traffic_egress_bytes != 0
+                       OR traffic_bytes_bonus != 0
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('traffic_quota_month', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (current_month,),
+                )
+            return True
+
+    def add_key_traffic_usage(
+        self,
+        key_id: str,
+        ingress_bytes: int,
+        egress_bytes: int,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        ingress = max(0, int(ingress_bytes))
+        egress = max(0, int(egress_bytes))
+        total = ingress + egress
+        if total <= 0:
+            return
+        self.ensure_traffic_period(now)
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE api_keys
+                    SET traffic_ingress_bytes = traffic_ingress_bytes + ?,
+                        traffic_egress_bytes = traffic_egress_bytes + ?,
+                        traffic_bytes_used = traffic_bytes_used + ?
+                    WHERE id = ?
+                    """,
+                    (ingress, egress, total, key_id),
+                )
+
+    def get_next_traffic_reset_at(self, now: datetime | None = None) -> str:
+        return next_month_start_iso(now)
+
+    def get_traffic_reset_status(self, now: datetime | None = None) -> dict[str, Any]:
+        return {
+            "month": traffic_month_key(now),
+            "next_reset_at": next_month_start_iso(now),
+        }
 
     def create_job(
         self,

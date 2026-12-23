@@ -77,7 +77,11 @@ async def get_me(
 ) -> dict[str, Any]:
     settings = _get_settings(request)
     next_reset = db.get_next_quota_reset_at(settings.quota_reset_interval_days)
-    return key.to_me_response(next_quota_reset_at=next_reset).model_dump()
+    next_traffic_reset = db.get_next_traffic_reset_at(request.app.state.now_fn())
+    return key.to_me_response(
+        next_quota_reset_at=next_reset,
+        next_traffic_reset_at=next_traffic_reset,
+    ).model_dump()
 
 
 @router.get("/v1/capabilities")

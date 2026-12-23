@@ -58,6 +58,8 @@ class KeyCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     scopes: list[ScopeLiteral] = Field(min_length=1)
     gpu_seconds_limit: int | None = Field(default=None, ge=0)
+    traffic_bytes_limit: int | None = Field(default=None, ge=0)
+    traffic_bytes_bonus: int | None = Field(default=None, ge=0)
     max_call_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_queue_wait_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_upload_bytes: int | None = Field(default=None, ge=1024, le=10 * 1024 * 1024 * 1024)
@@ -88,6 +90,9 @@ class KeyPatchRequest(BaseModel):
     scopes: list[ScopeLiteral] | None = Field(default=None, min_length=1)
     gpu_seconds_limit: int | None = Field(default=None, ge=0)
     clear_gpu_seconds_limit: bool = False
+    traffic_bytes_limit: int | None = Field(default=None, ge=0)
+    traffic_bytes_bonus: int | None = Field(default=None, ge=0)
+    clear_traffic_bytes_limit: bool = False
     max_call_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_queue_wait_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_upload_bytes: int | None = Field(default=None, ge=1024, le=10 * 1024 * 1024 * 1024)
@@ -132,6 +137,12 @@ class KeyOut(BaseModel):
     gpu_seconds_limit: int | None
     gpu_seconds_used: int
     gpu_seconds_remaining: int | None
+    traffic_bytes_limit: int | None = None
+    traffic_bytes_bonus: int = 0
+    traffic_bytes_used: int = 0
+    traffic_ingress_bytes: int = 0
+    traffic_egress_bytes: int = 0
+    traffic_bytes_remaining: int | None = None
     max_call_seconds: int
     max_queue_wait_seconds: int
     max_upload_bytes: int
@@ -145,6 +156,7 @@ class KeyOut(BaseModel):
     enabled: bool
     notes: str
     next_quota_reset_at: str | None = None
+    next_traffic_reset_at: str | None = None
     owner_id: str | None = None
     owner: KeyOwnerOut | None = None
 
@@ -161,6 +173,12 @@ class MeResponse(BaseModel):
     gpu_seconds_limit: int | None
     gpu_seconds_used: int
     gpu_seconds_remaining: int | None
+    traffic_bytes_limit: int | None = None
+    traffic_bytes_bonus: int = 0
+    traffic_bytes_used: int = 0
+    traffic_ingress_bytes: int = 0
+    traffic_egress_bytes: int = 0
+    traffic_bytes_remaining: int | None = None
     max_call_seconds: int
     max_queue_wait_seconds: int
     max_upload_bytes: int
@@ -172,6 +190,7 @@ class MeResponse(BaseModel):
     last_used_at: str | None
     enabled: bool
     next_quota_reset_at: str | None = None
+    next_traffic_reset_at: str | None = None
     owner_id: str | None = None
     owner: KeyOwnerOut | None = None
 
@@ -197,6 +216,8 @@ class SsoKeyCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     scopes: list[ScopeLiteral] = Field(min_length=1)
     gpu_seconds_limit: int | None = Field(default=None, ge=0)
+    traffic_bytes_limit: int | None = Field(default=None, ge=0)
+    traffic_bytes_bonus: int | None = Field(default=None, ge=0)
     max_call_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_queue_wait_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_upload_bytes: int | None = Field(default=None, ge=1024, le=10 * 1024 * 1024 * 1024)
@@ -236,6 +257,9 @@ class SsoKeyPatchRequest(BaseModel):
     scopes: list[ScopeLiteral] | None = Field(default=None, min_length=1)
     gpu_seconds_limit: int | None = Field(default=None, ge=0)
     clear_gpu_seconds_limit: bool = False
+    traffic_bytes_limit: int | None = Field(default=None, ge=0)
+    traffic_bytes_bonus: int | None = Field(default=None, ge=0)
+    clear_traffic_bytes_limit: bool = False
     max_call_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_queue_wait_seconds: int | None = Field(default=None, ge=1, le=86400)
     max_upload_bytes: int | None = Field(default=None, ge=1024, le=10 * 1024 * 1024 * 1024)

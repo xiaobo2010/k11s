@@ -54,6 +54,7 @@ class JobManager:
             seed_quota_anchor=(self.settings.quota_reset_interval_days > 0),
             now=self._now_fn(),
         )
+        self.db.ensure_traffic_period(now=self._now_fn())
         self.check_quota_reset()
         queued = self.db.recover_interrupted_jobs()
         for job in queued:
