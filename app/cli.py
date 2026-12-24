@@ -151,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ck = sub.add_parser("create-key", help="创建新的 API Key")
     ck.add_argument("--name", required=True, help="Key 名称")
-    ck.add_argument("--scopes", default="", help="逗号分隔权限: blender,comfyui,ollama,admin")
+    ck.add_argument("--scopes", default="", help=f"逗号分隔权限: {','.join(ALLOWED_SCOPES)}")
     ck.add_argument("--admin", action="store_true", help="授予 admin 全权")
     ck.add_argument("--gpu-seconds-limit", type=int, default=None, help="累计 GPU 配额秒数 (留空不限)")
     ck.add_argument("--traffic-bytes-limit", type=int, default=None, help="每月流量配额字节数 (留空不限)")

@@ -74,6 +74,20 @@ def _parse_csv_tuple(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _env_secret(env_file_map: dict[str, str], name: str, file_name: str) -> str:
+    raw = _env_get(env_file_map, name, "").strip()
+    if raw:
+        return raw
+    path_raw = _env_get(env_file_map, file_name, "").strip()
+    if not path_raw:
+        return ""
+    path = Path(path_raw).expanduser()
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def _env_positive_float(env_file_map: dict[str, str], name: str, default: float) -> float:
     raw = _env_get(env_file_map, name, "").strip()
     if not raw:
@@ -205,6 +219,13 @@ class Settings:
     training_max_runtime_seconds: int = 3600
     training_max_checkpoint_bytes: int = 4 * 1024 * 1024 * 1024
     training_max_output_bytes: int = 16 * 1024 * 1024 * 1024
+    agy_mcp_url: str = "http://127.0.0.1:8765/mcp"
+    agy_mcp_token: str = ""
+    memory_mcp_url: str = "http://127.0.0.1:4748/mcp"
+    memory_mcp_token: str = ""
+    agy_workspace_root: Path | None = None
+    memory_relay_tag: str = ""
+    agy_dispatch_paused: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -267,6 +288,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
     env_map = _parse_env_file(resolved_env_file)
 
     data_dir = Path(_env_get(env_map, "GPU_GATEWAY_DATA_DIR", str(PROJECT_ROOT / "data"))).expanduser()
+    workspace = _parse_optional_abs_path(_env_get(env_map, "AGY_WORKSPACE_ROOT", ""), "AGY_WORKSPACE_ROOT")
+    if workspace and (".." in workspace.parts or not workspace.name):
+        raise ValueError("AGY_WORKSPACE_ROOT 必须是独立目录的绝对路径")
     training_dir = Path(_env_get(env_map, "TRAINING_DIR", str(data_dir / "training"))).expanduser()
     training_project_dir = Path(_env_get(env_map, "TRAINING_PROJECT_DIR", str(training_dir / "project"))).expanduser()
     training_models_dir = Path(_env_get(env_map, "TRAINING_MODELS_DIR", str(training_dir / "models"))).expanduser()
@@ -440,6 +464,15 @@ def load_settings(env_file: Path | None = None) -> Settings:
         training_max_output_bytes=max(
             1024 * 1024, _env_int(env_map, "TRAINING_MAX_OUTPUT_BYTES", 16 * 1024 * 1024 * 1024)
         ),
+        agy_mcp_url=_env_get(env_map, "AGY_MCP_URL", "http://127.0.0.1:8765/mcp").strip()
+        or "http://127.0.0.1:8765/mcp",
+        agy_mcp_token=_env_secret(env_map, "AGY_MCP_HTTP_TOKEN", "AGY_MCP_HTTP_TOKEN_FILE"),
+        agy_dispatch_paused=_env_bool(env_map, "AGY_DISPATCH_PAUSED", False),
+        memory_mcp_url=_env_get(env_map, "MEMORY_MCP_URL", "http://127.0.0.1:4748/mcp").strip()
+        or "http://127.0.0.1:4748/mcp",
+        memory_mcp_token=_env_secret(env_map, "MEMORY_MCP_TOKEN", "MEMORY_MCP_TOKEN_FILE"),
+        agy_workspace_root=workspace,
+        memory_relay_tag=_env_get(env_map, "MEMORY_RELAY_TAG", "").strip(),
     )
 
 

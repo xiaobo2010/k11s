@@ -7,8 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-ALLOWED_SCOPES = ("admin", "blender", "comfyui", "ollama", "containers", "training")
-ScopeLiteral = Literal["admin", "blender", "comfyui", "ollama", "containers", "training"]
+ALLOWED_SCOPES = ("admin", "blender", "comfyui", "ollama", "containers", "training", "agy", "memory", "memory_relay")
+ScopeLiteral = Literal["admin", "blender", "comfyui", "ollama", "containers", "training", "agy", "memory", "memory_relay"]
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "canceled", "timed_out")
 TERMINAL_JOB_STATUSES = {"succeeded", "failed", "canceled", "timed_out"}
 TRAINING_JOB_KINDS = ("assoc_train", "assoc_retriever", "assoc_probe", "custom")

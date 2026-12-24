@@ -18,6 +18,13 @@ import uuid
 import zipfile
 from pathlib import Path
 
+_MCP_DIR = str(Path(__file__).resolve().parent)
+if _MCP_DIR not in sys.path:
+    sys.path.insert(0, _MCP_DIR)
+
+import mcp_transport
+import remote_tools
+
 SERVER_NAME = "k11s"
 SERVER_VERSION = "0.1.0"
 BASE_URL = os.environ.get("K11S_BASE_URL", "https://gpuapi.xiaobocloud.fun").rstrip("/")
@@ -36,6 +43,14 @@ SSH_BASE = [
     SSH_HOST,
 ]
 MAX_TEXT = 60000
+SURFACE, SURFACE_ERROR = remote_tools.resolve_surface(os.environ.get("K11S_SURFACE", "local"))
+CODEX_MANAGER = SURFACE == "dispatcher" and os.environ.get("K11S_DISPATCH_WORKSPACES") == "1"
+SPLIT_DISPATCH = SURFACE == "local" and os.environ.get("K11S_SPLIT_DISPATCH") == "1"
+MEMORY_MCP_URL = remote_tools.default_memory_url(BASE_URL, SURFACE)
+AGY_REMOTE_MCP_URL = remote_tools.default_agy_url(BASE_URL)
+AGY_REMOTE_CWD = os.environ.get("K11S_AGY_REMOTE_CWD", "/ssd/7a40/opencode-workspace")
+DEFAULT_MEMORY_ALIASES = remote_tools.DEFAULT_MEMORY_ALIASES
+_MCP_SESSIONS = mcp_transport.SESSIONS
 
 
 class ToolError(Exception):
@@ -82,7 +97,15 @@ def _raw_request(method, path, query=None, body=None, headers=None, timeout=60, 
     url = _build_url(path, query)
     data = None
     hdrs = {"Accept": "application/json", "User-Agent": f"{SERVER_NAME}-mcp/{SERVER_VERSION}"}
-    if auth:
+    if auth and path.startswith("/v1/agy/workspaces") and (SPLIT_DISPATCH or CODEX_MANAGER):
+        try:
+            key = Path(os.environ["K11S_WORKSPACE_KEY_FILE"]).read_text(encoding="utf-8").strip()
+        except (KeyError, OSError) as exc:
+            raise ToolError("工作区专用凭据不可用") from exc
+        if not key:
+            raise ToolError("工作区专用凭据为空")
+        hdrs["Authorization"] = "Bearer " + key
+    elif auth:
         hdrs["Authorization"] = "Bearer " + _api_key()
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -681,6 +704,8 @@ def tool_api(args):
     path = args.get("path")
     if not path or not isinstance(path, str) or not path.startswith("/"):
         raise ToolError("path 必须以 / 开头")
+    if urllib.parse.unquote(urllib.parse.urlsplit(path).path).startswith(("/v1/agy/", "/v1/memory/")):
+        raise ToolError("请使用专用调度、工作区或记忆工具")
     query = args.get("query")
     if query is not None and not isinstance(query, dict):
         raise ToolError("query 必须是对象")
@@ -1199,7 +1224,70 @@ def tool_acemusic_library(args):
     raise ToolError("action 必须是 list/show/export")
 
 
-TOOLS = [
+MEMORY_TOOL_NAMES = remote_tools.MEMORY_TOOL_NAMES
+AGY_REMOTE_TOOL_NAMES = remote_tools.AGY_REMOTE_TOOL_NAMES
+
+
+def _memory_token():
+    if SURFACE == "remote":
+        return remote_tools.load_api_key_file(error_cls=ToolError)
+    token = os.environ.get("K11S_MEMORY_TOKEN", "").strip()
+    if token:
+        return token
+    if MEMORY_MCP_URL.startswith(BASE_URL + "/"):
+        return _api_key()
+    return None
+
+
+def _agy_remote_token():
+    if SURFACE == "dispatcher":
+        return remote_tools.load_api_key_file(error_cls=ToolError)
+    return _api_key()
+
+
+def _memory_aliases():
+    return remote_tools.memory_aliases(error_cls=ToolError)
+
+
+def _memory_wrapper(tool_name):
+    def _call(args):
+        return remote_tools.call_memory_tool(
+            tool_name,
+            args,
+            surface=SURFACE,
+            memory_url=MEMORY_MCP_URL,
+            token_provider=_memory_token,
+            aliases_provider=_memory_aliases,
+            error_cls=ToolError,
+        )
+
+    return _call
+
+
+def _agy_remote_wrapper(tool_name):
+    def _call(args):
+        result = remote_tools.call_agy_tool(
+            tool_name,
+            args,
+            surface=SURFACE,
+            agy_url=AGY_REMOTE_MCP_URL,
+            agy_cwd=AGY_REMOTE_CWD,
+            token_provider=_agy_remote_token,
+            error_cls=ToolError,
+        )
+        if SURFACE in ("local", "dispatcher") and os.environ.get("K11S_AGY_CAPTURE", "").strip() == "1":
+            try:
+                import agy_capture
+
+                agy_capture.maybe_capture(tool_name, args, result, surface=SURFACE)
+            except Exception:
+                pass
+        return result
+
+    return _call
+
+
+GPU_TOOLS = [
     {
         "name": "overview",
         "description": "查看 xiaoboserver 的统一 GPU 状态：k11s 网关 GPU/仲裁器/队列/后端健康、运行中任务与容器、配额、acemusic 服务状态和冲突提示。提交 GPU 任务或启动 acemusic 前先看这个。",
@@ -1468,6 +1556,43 @@ TOOLS = [
     },
 ]
 
+def _workspace_request_json(method, path, body=None):
+    if not isinstance(method, str) or method.upper() not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        raise ToolError("method 必须是 GET/POST/PUT/PATCH/DELETE")
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise ToolError("path 必须以 / 开头")
+    return api_json(method.upper(), path, body=body, timeout=300)
+
+
+WORKSPACE_TOOLS = []
+WORKSPACE_FUNCS = {}
+if SURFACE == "local" or CODEX_MANAGER:
+    import workspaces
+
+    _workspace_tools, _workspace_funcs = workspaces.register(_workspace_request_json, ToolError)
+    WORKSPACE_TOOLS = list(_workspace_tools or [])
+    WORKSPACE_FUNCS = dict(_workspace_funcs or {})
+
+def _surface_tools():
+    tools = remote_tools.surface_tools(SURFACE, GPU_TOOLS, WORKSPACE_TOOLS)
+    if CODEX_MANAGER:
+        return tools + WORKSPACE_TOOLS
+    if SPLIT_DISPATCH:
+        return [t for t in tools if t['name'] not in AGY_REMOTE_TOOL_NAMES]
+    return tools
+
+
+TOOLS = _surface_tools()
+
+
+def _instructions():
+    if CODEX_MANAGER:
+        return '仅 Codex 主代理管理远端 AGY 和工作区，禁止通过 ocgo 或其他代理转派。未放行不登录、不调用。确认授权后先查远端额度，使用同步返回的 cwd 异步派发，中断先查原任务。终态由本机捕获摘要，复核后下载验收。'
+    if SPLIT_DISPATCH:
+        return 'OpenCode 主控管理工作区，只有 antigravity 调度员可以在用户放行后管理远端 AGY。禁用通用 API 代派。记忆直连本机。共享 RTX 4090 没有仲裁，提交 GPU 作业前先查 overview 并停止 acemusic。'
+    return remote_tools.instructions(SURFACE, SURFACE_ERROR)
+
+
 TOOL_FUNCS = {
     "overview": tool_overview,
     "api": tool_api,
@@ -1489,6 +1614,14 @@ TOOL_FUNCS = {
     "acemusic_generate": tool_acemusic_generate,
     "acemusic_library": tool_acemusic_library,
 }
+for _name in MEMORY_TOOL_NAMES:
+    TOOL_FUNCS[_name] = _memory_wrapper(_name)
+for _name in AGY_REMOTE_TOOL_NAMES:
+    TOOL_FUNCS[_name] = _agy_remote_wrapper(_name)
+for _wname, _wfunc in WORKSPACE_FUNCS.items():
+    if _wname in TOOL_FUNCS:
+        raise RuntimeError(f"workspace 工具与内置工具重名: {_wname}")
+    TOOL_FUNCS[_wname] = _wfunc
 
 
 def _render_result(data, is_error=False):
@@ -1506,12 +1639,19 @@ def _handle_call(params):
     arguments = params.get("arguments") or {}
     if not isinstance(arguments, dict):
         return _render_result("arguments 必须是对象", True)
+    if SURFACE == "invalid":
+        detail = remote_tools.rejection_message(SURFACE, name)
+        if SURFACE_ERROR:
+            detail = detail + ": " + SURFACE_ERROR
+        return _render_result(detail, True)
+    if not isinstance(name, str) or not any(t['name'] == name for t in _surface_tools()):
+        return _render_result(remote_tools.rejection_message(SURFACE, name), True)
     func = TOOL_FUNCS.get(name)
     if not func:
         return _render_result(f"未知工具: {name}", True)
     try:
         return _render_result(func(arguments), False)
-    except ToolError as exc:
+    except (ToolError, remote_tools.RemoteToolError) as exc:
         return _render_result(str(exc), True)
     except Exception as exc:
         log("tool error " + name + ": " + traceback.format_exc())
@@ -1538,7 +1678,7 @@ def _handle(message):
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                "instructions": "k11s GPU gateway (xiaoboserver) + acemusic unified MCP. Shared RTX 4090 has no arbitration between gateway and acemusic: check overview and stop acemusic before submitting GPU gateway jobs.",
+                "instructions": _instructions(),
             },
         }
     if method == "notifications/initialized" or (msg_id is None and method and method.startswith("notifications/")):
@@ -1546,7 +1686,7 @@ def _handle(message):
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _surface_tools()}}
     if method == "tools/call":
         if msg_id is None:
             return None

@@ -710,6 +710,13 @@ def test_root_content_negotiation_and_static_spa(client: TestClient) -> None:
     assert "admin-status-body" in r_html.text
     assert "admin-users-container" in r_html.text
     assert "create-admin-key-form" in r_html.text
+    self_form = r_html.text.split('id="create-self-key-form"', 1)[1].split("</form>", 1)[0]
+    admin_form = r_html.text.split('id="create-admin-key-form"', 1)[1].split("</form>", 1)[0]
+    edit_scopes = r_html.text.split('id="edit-key-scopes"', 1)[1].split("</div>", 1)[0]
+    for scope in ("agy", "memory", "memory_relay"):
+        assert f'value="{scope}"' not in self_form
+        assert f'<input type="checkbox" name="scopes" value="{scope}" />' in admin_form
+        assert f'<input type="checkbox" value="{scope}" />' in edit_scopes
     assert "admin-keys-container" in r_html.text
     assert "admin-jobs-container" in r_html.text
     assert "edit-key-unlimited" in r_html.text

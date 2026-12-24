@@ -1,0 +1,19 @@
+[Unit]
+Description=K11S read-only project memory relay
+After=opencode-mem-bridge.service
+Wants=opencode-mem-bridge.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/opencode/k11s-relay.conf
+Environment=K11S_RELAY_KEY_FILE=%h/.config/opencode/credentials/k11s-memory-relay-key
+ExecStart=/usr/bin/python3 -IB %h/projects/gpu-gateway/scripts/memory_relay.py
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+UMask=0077
+TasksMax=16
+MemoryMax=192M
+
+[Install]
+WantedBy=default.target

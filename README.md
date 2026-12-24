@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>把单机单卡的 GPU 工作负载统一收拢到一个 HTTPS + Bearer Key 入口</b><br/>
-  Blender 渲染 · ComfyUI 工作流 · Ollama / llama.cpp · 受管容器 · 白名单训练
+  Blender 渲染 · ComfyUI 工作流 · Ollama / llama.cpp · 受管容器 · 白名单训练 · MCP 与远端工作区
 </p>
 
 <p align="center">
@@ -13,6 +13,8 @@
 </p>
 
 面向单机单卡（如 RTX 4090 24GB）环境的 FastAPI 网关，把 GPU 工作负载统一收拢到同一个 HTTPS + Bearer Key 入口：Blender 无头渲染（Docker 隔离 + 可选 ffmpeg NVENC 转码）、ComfyUI 工作流任务、Ollama / llama.cpp 推理、受管容器与白名单训练作业。单进程内通过全局 FIFO 租约仲裁，保证同一时间只有一个独占任务占用 GPU，并按实际持有租约的墙钟时间计费。
+
+用 OpenCode 或 Codex 管理任务？从 [MCP 接入指南](mcp/k11s-mcp/README.md) 开始，按角色选用[提示词](mcp/k11s-mcp/PROMPTS.md)。只需要传文件或查询项目记忆时，可以保持远端 AGY 调度暂停。
 
 <p align="center">
   <img src="docs/assets/console.png" alt="k11s 控制台预览" width="920">
@@ -30,6 +32,8 @@
 | llama-assoc / k11s CLI | `/v1/llama-assoc/infer`（token ID）与 `/v1/llama-assoc/chat`（文本 prompt，网关 tokenize/decode、多模型切换、采样与 EOS 提前停止）；配套 `cli/k11s.py` 命令行 TUI 支持本地 llama.cpp 或远端 k11s 网关 |
 | 受管容器 | 镜像白名单、CPU/内存/GPU 配额账本、幂等控制、端口发布与受鉴权代理、日志、空闲休眠与自动销毁 |
 | 白名单训练 | `assoc_train` / `assoc_retriever` / `assoc_probe` 作业，资产哈希校验、断点恢复、隔离执行与产物下载 |
+| MCP 与 AGY | 同一个 stdio 入口按角色提供 GPU 管理、工作区交付、远端作业调度或只读记忆查询。AGY 作业独立于 GPU 队列 |
+| 远端工作区 | 按文件清单分块同步，单工作树最多 10 GiB、2,048 个文件。按摘要复核差异，下载到新目录后再验收 |
 | 配额与公平调度 | 单 worker 全局 FIFO GPU 租约、按墙钟时间计费、周期自动重置、排队上限与取消/超时语义 |
 | 控制台与 SSO | 自包含深色 SPA（无外部 CDN），Authentik `forward_auth` 登录、Key 绑定门禁与管理员后台 |
 | 安全与归档 | Bearer Key 哈希存储、路径防穿越、防符号链接、CSP / HSTS、上传自动解包与产物 zip 打包 |
@@ -40,6 +44,7 @@
 - [架构与调度机制](#架构与调度机制)
 - [快速开始](#快速开始)
 - [相关文档](#相关文档)
+- [MCP 接入与提示词](#mcp-接入与提示词)
 - [API 与调用示例](#api-与调用示例)
 - [统一错误格式与常见状态码](#统一错误格式与常见状态码)
 - [配额、超时与取消语义](#配额超时与取消语义)
@@ -57,16 +62,24 @@
 flowchart LR
   Client["脚本 / APP<br/>Bearer gpuk_..."] --> Edge
   Browser["浏览器<br/>SSO 控制台"] --> Edge
+  Agent["OpenCode / Codex"] -->|stdio| MCP["k11s MCP"]
+  MCP --> Edge
   Edge["Caddy / Authentik / frpc<br/>HTTPS · forward_auth · 隧道"] --> API
 
   subgraph GW["k11s 网关进程（--workers 1）"]
     API["FastAPI"] --> Auth["Bearer / SSO 鉴权"]
     Auth --> Arbiter["GPU FIFO 仲裁与配额"]
+    Auth --> Workspace["工作区与私有基线"]
+    Auth --> Proxy["AGY MCP 代理"]
+    Auth --> Relay["项目记忆请求队列（可选）"]
     Arbiter --> Jobs["JobManager / ContainerManager"]
     Jobs --> DB[(SQLite WAL)]
     Jobs --> Transfer["上传解包 / 产物打包"]
   end
 
+  Proxy -. 授权后 .-> AGY["远端 agy-mcp"]
+  LocalRelay["本机回源服务"] -->|主动长轮询| Edge
+  LocalRelay --> Memory["本机记忆桥"]
   Jobs --> Blender["Blender 渲染<br/>Docker + ffmpeg NVENC"]
   Jobs --> ComfyUI["ComfyUI"]
   Jobs --> Ollama["Ollama / llama.cpp"]
@@ -116,14 +129,25 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 | [docs/TRAINING_API.md](docs/TRAINING_API.md) | 训练任务 API：能力查询、作业提交、恢复训练、metrics / logs / checkpoint 下载 |
 | [docs/CONTAINER_HOST_API.md](docs/CONTAINER_HOST_API.md) | 容器托管 Host API 设计与接口说明：配额、生命周期、幂等、端口代理与审计 |
 | [docs/CONTAINER_HOST_ROADMAP.md](docs/CONTAINER_HOST_ROADMAP.md) | 容器托管 API 演进规划 |
-| [mcp/k11s-mcp/server.py](mcp/k11s-mcp/server.py) | stdio MCP 服务器：覆盖网关任务/容器/产物与 xiaoboserver acemusic 统一管理 |
+| [docs/AGY_REMOTE.md](docs/AGY_REMOTE.md) | AGY 任务工作区、记忆回源、验收与回滚 |
+| [MCP 接入指南](mcp/k11s-mcp/README.md) | OpenCode、Codex 和远端 AGY 配置，工具清单与离线自检 |
+| [MCP 提示词](mcp/k11s-mcp/PROMPTS.md) | 主控、调度员、执行者的规则以及任务简报示例 |
 | 运行时 `/docs`、`/openapi.json` | 由 FastAPI 自动生成的交互式接口文档与 OpenAPI Schema |
 
-### 本地 MCP 服务器
+## MCP 接入与提示词
 
-`mcp/k11s-mcp/server.py` 仅依赖 Python 3 标准库，通过 stdio 提供 MCP 工具：`overview`、`api`、`jobs`、`job_get`、`job_cancel`、`job_download`、`training_capabilities`、`training_submit`、`scripts`、`containers`、`container_create`、`container_action`、`container_proxy`、`container_files`、`acemusic_status`、`acemusic_start`、`acemusic_stop`、`acemusic_generate`、`acemusic_library`。
+将整个 [`mcp/k11s-mcp/`](mcp/k11s-mcp/) 放在运行客户端的机器上，由客户端用 Python 3.12+ 启动 `server.py`。stdio 服务只依赖标准库，不用启动本地 FastAPI。先按[接入指南](mcp/k11s-mcp/README.md)离线枚举工具，再配置自己的网关地址和专用凭据文件。
 
-环境变量：`K11S_BASE_URL`（默认 `https://gpuapi.xiaobocloud.fun`）、`K11S_API_KEY_FILE`（默认 `~/.config/opencode/credentials/gpu-gateway-admin-key`）、`K11S_SSH_HOST`（默认 `xiaoboserver`）。acemusic 相关工具通过 SSH 调用远端的 acemusic CLI（默认路径 `/home/xiaobo2010/.local/bin/acemusic`，模型与输出位于 `/ssd/p5520/acemusic`）。共享 GPU 且无仲裁时，提交 GPU 作业前应先停止 acemusic 服务。
+| 角色 | 注册名 | 工具数 | 谁做什么 |
+|---|---|---:|---|
+| OpenCode 主控 | `k11s` | 31 | 管理 GPU、本机记忆和工作区，负责最终验收 |
+| OpenCode 的 `antigravity` 子代理 | `k11s_dispatch` | 9 | 仅管理远端 AGY 作业 |
+| Codex 主代理 | `k11s_remote` | 14 | 直接管理工作区与远端作业，不经 OpenCode 转派 |
+| 远端 AGY | `k11s` | 3 | 只读授权项目记忆和精简的全局用户画像 |
+
+未分工的 `local` 默认列出 40 项工具。上表需要显式配置角色及客户端权限，注册名和[提示词](mcp/k11s-mcp/PROMPTS.md)本身不限制权限。共享 GPU 时，先查 `overview`，确认 acemusic 已停再提交 GPU 作业。
+
+[网关配置模板](deploy/gpu-gateway.service.d/20-agy-workspaces.conf)显式设 `AGY_DISPATCH_PAUSED=true`，只拦截 `/v1/agy/mcp`。这不会停掉上游服务的后台任务。首次启用前请核对[账号、资源限制和记忆回源](docs/AGY_REMOTE.md)。
 
 ## API 与调用示例
 
@@ -133,6 +157,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 |---|---|---|
 | 服务发现 | `GET /`、`GET /healthz`、`GET /admin`、`GET /docs`、`GET /openapi.json` | 公开（`/` 按 `Accept` 返回 SPA 或 JSON） |
 | 自身信息 | `GET /v1/me`、`GET /v1/capabilities` | Bearer |
+| AGY | `/v1/agy/mcp`、`/v1/agy/workspaces` 及子路径 | Bearer + `agy` scope |
+| 项目记忆 | `/v1/memory/mcp`、`/v1/memory/status` | Bearer + `memory` scope |
+| 本机回源 | `/v1/memory/relay/next`、`/v1/memory/relay/reply` | Bearer + `memory_relay` scope |
 | Blender | `POST /v1/blender/jobs` | Bearer + `blender` scope |
 | ComfyUI | `POST /v1/comfyui/jobs` | Bearer + `comfyui` scope |
 | 统一任务 | `/v1/jobs`、`/v1/jobs/{id}`、`/v1/jobs/{id}/cancel`、`/v1/jobs/{id}/artifacts/{name}`、`/v1/jobs/{id}/artifacts.zip` | Bearer |
@@ -301,13 +328,20 @@ CLI 环境变量：`K11S_BACKEND`（`auto`）、`K11S_BASE_URL`（默认 `https:
 网关按以下顺序读取配置，真实环境变量优先于项目根目录下的 `.env` 文件：
 
 <details>
-<summary><b>展开完整环境变量列表（81 项）</b></summary>
+<summary><b>展开网关环境变量列表</b></summary>
 
 | 变量名 | 默认值 | 说明 |
 |---|---|---|
 | `GPU_GATEWAY_DATA_DIR` | `<项目目录>/data` | SQLite 数据库与任务工作目录根路径（`.env.example` 示例为 `/opt/gpu-gateway/data`） |
 | `GPU_GATEWAY_BIND` | `127.0.0.1` | 监听地址 |
 | `GPU_GATEWAY_PORT` | `8787` | 监听端口 |
+| `AGY_WORKSPACE_ROOT` | 空 | 独立的工作区根目录，必须为绝对路径。未设置时工作区接口返回 503 |
+| `AGY_DISPATCH_PAUSED` | `false` | 设为 `true` 暂停 AGY 代理；仓库内的工作区 drop-in 已设为 `true` |
+| `AGY_MCP_URL` | `http://127.0.0.1:8765/mcp` | 网关访问的 AGY 上游 |
+| `AGY_MCP_HTTP_TOKEN_FILE` | 空 | 上游认证文件路径；环境变量 `AGY_MCP_HTTP_TOKEN` 非空时优先 |
+| `MEMORY_RELAY_TAG` | 空 | 指定单项目标签后启用只读回源。留空走直连代理，不保证只读 |
+| `MEMORY_MCP_URL` | `http://127.0.0.1:4748/mcp` | 仅直连模式使用的记忆上游 |
+| `MEMORY_MCP_TOKEN_FILE` | 空 | 直连上游认证文件路径；环境变量 `MEMORY_MCP_TOKEN` 非空时优先 |
 | `GPU_GATEWAY_PUBLIC_BASE_URL` | `http://127.0.0.1:8787` | 对外入口地址（用于 `/` 返回信息；`.env.example` 示例为 `https://gpu.example.com`） |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | ComfyUI 本地地址 |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama/llama.cpp 兼容后端地址 |
@@ -482,6 +516,7 @@ curl -fsS http://127.0.0.1:8787/healthz
 - 反代覆盖范围：Caddy 必须对 `/`、`/admin`、`/static/*`、`/v1/sso*` 启用 `forward_auth`，将 Authentik 返回的 `X-Authentik-*` 头转发到后端，并注入 `X-Gateway-SSO-Secret`（值为 `SSO_PROXY_SECRET`）。
 - 防伪造要求：上游 Caddy **必须先清除或覆盖客户端原始传入的 `X-Authentik-*` 与 `X-Gateway-SSO-Secret` 头**，绝不能直接透传不可信客户端头；Bearer API 路由（`/v1/me`、`/v1/capabilities`、`/v1/blender/*`、`/v1/comfyui/*`、`/v1/ollama/*`、`/v1/llama-assoc/*`、`/v1/jobs/*`、`/v1/containers`、`/v1/containers/*`、`/v1/training/*`、`/v1/admin/*`）继续走 `Authorization: Bearer gpuk_...` 鉴权，不应强制登录跳转（注意在 Caddy Bearer 直通白名单中需加入 `/v1/containers`、`/v1/containers/*` 与 `/v1/llama-assoc/*`）。
 - `SSO_ENABLED=false` 时，所有 `/v1/sso/*` 接口返回 `403`（`error.code: sso_disabled`）。
+- 需要跨机接入时，按需将 `/v1/agy/*`、`/v1/memory/*` 纳入 Bearer 鉴权路由，不对 MCP 请求返回 SSO 登录页。`agy`、`memory` 和 `memory_relay` 由管理员分别签发，普通用户不能自助申请。
 
 ### SSO 页面与 API 路由清单
 
@@ -583,6 +618,7 @@ k11s/
 │   ├── host.py              # 宿主机 CPU、内存、负载与运行时长指标采集（/proc）
 │   ├── gpu.py               # 全局 GPU FIFO 租约仲裁、配额与有效超时计算
 │   ├── jobs.py              # 任务队列、状态流转、过期清理
+│   ├── memory_relay.py      # 单项目记忆队列与结果筛选
 │   ├── containers.py        # 容器运行时抽象、安全封装、容量账本与周期对账
 │   ├── training.py          # 训练资产登记、recipe/resume 校验与产物检查
 │   ├── transfer.py          # 上传解包、产物打包与临时文件清理
@@ -601,6 +637,8 @@ k11s/
 │   │   ├── public.py        # /, /healthz, /admin, /v1/me, /v1/capabilities
 │   │   ├── sso.py           # /v1/sso/* 用户自助与 SSO 管理员接口
 │   │   ├── admin.py         # /v1/admin/* 管理接口
+│   │   ├── agy_workspaces.py # 工作区、基线与分块传输
+│   │   ├── external_mcp.py  # AGY 代理、记忆代理与长轮询接口
 │   │   ├── jobs.py          # /v1/jobs/* 统一任务查询与产物下载
 │   │   ├── containers.py    # /v1/containers* 容器托管 Bearer 接口
 │   │   ├── training.py      # /v1/training/* 与 /v1/admin/training/* 训练接口
@@ -616,14 +654,25 @@ k11s/
 │   ├── k11s.py              # k11s 命令行 TUI（本地 llama.cpp / 远端 k11s 网关）
 │   └── samples.json         # TUI 内置公开样例
 ├── scripts/
+│   ├── memory_relay.py      # 本机主动回源
 │   └── render_setup.py      # Blender 无头渲染参数注入脚本
 ├── mcp/
 │   └── k11s-mcp/
-│       └── server.py        # stdio MCP 服务器（网关任务、容器与 acemusic）
+│       ├── README.md        # 接入说明与工具清单
+│       ├── PROMPTS.md       # 分角色提示词
+│       ├── agy_capture.py   # 本机任务终态摘要与去重账本
+│       ├── mcp_transport.py # MCP HTTP 与 SSE
+│       ├── remote_tools.py  # AGY 与记忆工具
+│       ├── workspaces.py    # 工作区快照与取回
+│       └── server.py        # stdio 入口、网关任务、容器与 acemusic
 ├── deploy/
+│   ├── agy-mcp-remote.service.d/ # AGY 资源限制模板
+│   ├── gpu-gateway.service.d/    # 工作区与暂停开关模板
+│   ├── k11s-memory-relay.service # 本机用户服务
 │   ├── gpu-gateway.service  # systemd 服务单元模板
 │   └── sudoers.gpugw        # gpugw 专用 sudoers 规则模板
 ├── docs/
+│   ├── AGY_REMOTE.md             # 工作区与记忆回源部署
 │   ├── assets/console.png         # 控制台界面预览截图
 │   ├── CONTAINER_HOST_API.md      # 容器托管 Host API 设计与接口说明
 │   ├── CONTAINER_HOST_ROADMAP.md  # 容器托管 API 演进规划

@@ -23,7 +23,11 @@ from app.db import Database
 from app.errors import register_exception_handlers
 from app.gpu import GpuArbiter
 from app.jobs import JobManager
-from app.routers import admin, blender, comfyui, containers, jobs, llama_assoc, ollama, public, sso, training
+from app.memory_relay import MemoryRelay
+from app.routers import (
+    admin, agy_workspaces, blender, comfyui, containers, external_mcp, jobs,
+    llama_assoc, ollama, public, sso, training,
+)
 from app.traffic import TrafficQuotaMiddleware
 from app.transfer import TransferService
 
@@ -129,6 +133,7 @@ def create_app(
     host_capacity_provider: Callable[[], dict[str, Any] | None] | None = None,
     now_fn: Callable[[], datetime] | None = None,
     training_runner: Any | None = None,
+    mcp_proxy_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     resolved_now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -199,6 +204,8 @@ def create_app(
     application.state.container_manager = container_manager
     application.state.transfer_service = transfer_service
     application.state.container_proxy_transport = container_proxy_transport
+    application.state.mcp_proxy_transport = mcp_proxy_transport
+    application.state.memory_relay = MemoryRelay(cfg.memory_relay_tag)
     application.state.now_fn = resolved_now_fn
 
     @application.middleware("http")
@@ -244,6 +251,8 @@ def create_app(
     application.include_router(llama_assoc.router)
     application.include_router(training.router)
     application.include_router(training.admin_router)
+    application.include_router(external_mcp.router)
+    application.include_router(agy_workspaces.router)
 
     return application
 
