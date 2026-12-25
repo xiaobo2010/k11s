@@ -37,7 +37,7 @@ JSONL
 
 ### OpenCode 主控和调度员
 
-合并到 [OpenCode V2 的 `mcp.servers`](https://opencode.ai/docs/mcp-servers)。先只注册 `k11s` 即可管理工作区。示例将 `k11s_dispatch` 保持禁用；在客户端配置权限，仅允许 `antigravity` 使用 `k11s_dispatch_*`，确认授权后再移除 `disabled`。不要让主控或桥接会话继承调度工具。
+合并到 [OpenCode V2 的 `mcp.servers`](https://opencode.ai/docs/mcp-servers)。先只注册 `k11s` 即可管理工作区。示例将 `remote_dispatch` 保持禁用；在客户端配置权限，仅允许 `antigravity` 使用 `remote_dispatch_*`，确认授权后再移除 `disabled`。不要让主控或桥接会话继承调度工具。OpenCode Slim 会为未授权的 MCP server 生成 `<name>_*` deny，并在子会话权限尾部重新追加；调度 server 名不要以其它 server 名加下划线开头（例如 `k11s_` 会覆盖 `k11s_dispatch_*`），本仓库约定使用 `remote_dispatch`。
 
 ```json
 {
@@ -56,7 +56,7 @@ JSONL
           "K11S_SSH_HOST": "gpu-host"
         }
       },
-      "k11s_dispatch": {
+      "remote_dispatch": {
         "type": "local",
         "disabled": true,
         "codemode": false,
@@ -121,7 +121,7 @@ K11S_AGY_REMOTE_CWD = "/srv/agy/workspaces"
 
 ## 工具清单
 
-表中使用 `tools/list` 返回的原名。客户端可能加注册名前缀，例如 `k11s_dispatch_agy_remote_status`。参数以当前进程返回的 `inputSchema` 为准。
+表中使用 `tools/list` 返回的原名。客户端可能加注册名前缀，例如 `remote_dispatch_agy_remote_status`。参数以当前进程返回的 `inputSchema` 为准。
 
 | 用途 | 工具 |
 |---|---|

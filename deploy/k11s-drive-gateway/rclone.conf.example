@@ -1,0 +1,8 @@
+# 由 rclone config 或 rclone authorize 生成后放到 /etc/k11s-drive/rclone.conf
+# 属主 k11s-drive:k11s-drive，权限 0600。不要把真实 client_secret、token 提交到仓库。
+[gdrive]
+type = drive
+scope = drive.file
+# client_id = <oauth-client-id>
+# client_secret = <oauth-client-secret>
+# token = <rclone-oauth-token-json>

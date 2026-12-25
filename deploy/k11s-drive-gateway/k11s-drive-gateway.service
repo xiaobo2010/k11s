@@ -1,0 +1,39 @@
+[Unit]
+Description=k11s Google Drive gateway (rclone backend)
+Documentation=https://github.com/xiaobo2010/k11s/blob/main/docs/GOOGLE_DRIVE.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=k11s-drive
+Group=k11s-drive
+EnvironmentFile=/etc/k11s-drive/gateway.env
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/k11s-drive-gateway/drive_gateway.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/k11s-drive
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

@@ -130,6 +130,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 | [docs/CONTAINER_HOST_API.md](docs/CONTAINER_HOST_API.md) | 容器托管 Host API 设计与接口说明：配额、生命周期、幂等、端口代理与审计 |
 | [docs/CONTAINER_HOST_ROADMAP.md](docs/CONTAINER_HOST_ROADMAP.md) | 容器托管 API 演进规划 |
 | [docs/AGY_REMOTE.md](docs/AGY_REMOTE.md) | AGY 任务工作区、记忆回源、验收与回滚 |
+| [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md) | OCI-ARM 上的 Google Drive 网关、OAuth 准备、出口路由与验证 |
 | [MCP 接入指南](mcp/k11s-mcp/README.md) | OpenCode、Codex 和远端 AGY 配置，工具清单与离线自检 |
 | [MCP 提示词](mcp/k11s-mcp/PROMPTS.md) | 主控、调度员、执行者的规则以及任务简报示例 |
 | 运行时 `/docs`、`/openapi.json` | 由 FastAPI 自动生成的交互式接口文档与 OpenAPI Schema |
@@ -141,7 +142,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 | 角色 | 注册名 | 工具数 | 谁做什么 |
 |---|---|---:|---|
 | OpenCode 主控 | `k11s` | 31 | 管理 GPU、本机记忆和工作区，负责最终验收 |
-| OpenCode 的 `antigravity` 子代理 | `k11s_dispatch` | 9 | 仅管理远端 AGY 作业 |
+| OpenCode 的 `antigravity` 子代理 | `remote_dispatch` | 9 | 仅管理远端 AGY 作业 |
 | Codex 主代理 | `k11s_remote` | 14 | 直接管理工作区与远端作业，不经 OpenCode 转派 |
 | 远端 AGY | `k11s` | 3 | 只读授权项目记忆和精简的全局用户画像 |
 
