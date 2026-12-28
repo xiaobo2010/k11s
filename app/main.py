@@ -17,6 +17,7 @@ from app.backends.llama_assoc import LlamaAssocBackend
 from app.backends.ollama import OllamaBackend
 from app.backends.systemd import SystemdController
 from app.backends.training import TrainingBackend
+from app.backends.video import VideoBackend
 from app.config import Settings, get_settings
 from app.containers import ContainerManager, ContainerRuntime
 from app.db import Database
@@ -26,7 +27,7 @@ from app.jobs import JobManager
 from app.memory_relay import MemoryRelay
 from app.routers import (
     admin, agy_workspaces, blender, comfyui, containers, external_mcp, jobs,
-    llama_assoc, ollama, public, sso, training,
+    llama_assoc, ollama, public, sso, training, video,
 )
 from app.traffic import TrafficQuotaMiddleware
 from app.transfer import TransferService
@@ -35,7 +36,7 @@ from app.transfer import TransferService
 class BodySizeLimitMiddleware:
     """Limit JSON/proxy request bodies while leaving multipart uploads and Ollama to their own handlers."""
 
-    _SKIP_EXACT = {"/v1/blender/jobs", "/v1/comfyui/jobs", "/v1/training/scripts"}
+    _SKIP_EXACT = {"/v1/blender/jobs", "/v1/comfyui/jobs", "/v1/video/jobs", "/v1/training/scripts"}
     _SKIP_PREFIXES = ("/v1/ollama", "/v1/llama-assoc")
 
     def __init__(
@@ -142,6 +143,7 @@ def create_app(
     systemd = SystemdController(cfg)
     blender_backend = BlenderBackend(cfg)
     comfyui_backend = ComfyUIBackend(cfg, systemd, transport=comfyui_transport)
+    video_backend = VideoBackend(cfg)
     ollama_backend = OllamaBackend(cfg, db, arbiter, systemd, transport=ollama_transport)
     llama_assoc_backend = LlamaAssocBackend(cfg, db, arbiter)
     training_backend = TrainingBackend(cfg, db, runner=training_runner)
@@ -151,6 +153,7 @@ def create_app(
         arbiter=arbiter,
         blender_backend=blender_backend,
         comfyui_backend=comfyui_backend,
+        video_backend=video_backend,
         training_backend=training_backend,
         now_fn=resolved_now_fn,
     )
@@ -197,6 +200,7 @@ def create_app(
     application.state.systemd = systemd
     application.state.blender_backend = blender_backend
     application.state.comfyui_backend = comfyui_backend
+    application.state.video_backend = video_backend
     application.state.ollama_backend = ollama_backend
     application.state.llama_assoc_backend = llama_assoc_backend
     application.state.training_backend = training_backend
@@ -247,6 +251,7 @@ def create_app(
     application.include_router(containers.router)
     application.include_router(blender.router)
     application.include_router(comfyui.router)
+    application.include_router(video.router)
     application.include_router(ollama.router)
     application.include_router(llama_assoc.router)
     application.include_router(training.router)

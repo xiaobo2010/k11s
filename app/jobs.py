@@ -27,6 +27,7 @@ class JobManager:
         arbiter: GpuArbiter,
         blender_backend: BlenderBackend,
         comfyui_backend: ComfyUIBackend,
+        video_backend: Any | None = None,
         training_backend: Any | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
@@ -35,6 +36,7 @@ class JobManager:
         self.arbiter = arbiter
         self.blender_backend = blender_backend
         self.comfyui_backend = comfyui_backend
+        self.video_backend = video_backend
         self.training_backend = training_backend
         self._now_fn: Callable[[], datetime] = now_fn or (lambda: datetime.now(timezone.utc))
 
@@ -242,6 +244,24 @@ class JobManager:
                     cancel_event=cancel_event,
                     on_prompt_id=lambda pid: self.db.update_job(job_id, prompt_id=pid),
                 )
+            elif fresh_job.kind == "video":
+                if self.video_backend is None:
+                    result = BackendResult(
+                        status="failed",
+                        error_code="misconfigured",
+                        error_message="视频后端未初始化",
+                        artifacts=[],
+                    )
+                else:
+                    params_dict = fresh_job.params_summary.get("params", {})
+                    result = await self.video_backend.run_job(
+                        job_id=job_id,
+                        work_dir=work_dir,
+                        params_dict=params_dict,
+                        params_summary=fresh_job.params_summary,
+                        timeout_seconds=effective_timeout,
+                        cancel_event=cancel_event,
+                    )
             elif fresh_job.kind in TRAINING_JOB_KINDS:
                 if self.training_backend is None:
                     result = BackendResult(

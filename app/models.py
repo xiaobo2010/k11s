@@ -7,8 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-ALLOWED_SCOPES = ("admin", "blender", "comfyui", "ollama", "containers", "training", "agy", "memory", "memory_relay")
-ScopeLiteral = Literal["admin", "blender", "comfyui", "ollama", "containers", "training", "agy", "memory", "memory_relay"]
+ALLOWED_SCOPES = ("admin", "blender", "comfyui", "ollama", "containers", "training", "agy", "memory", "memory_relay", "video")
+ScopeLiteral = Literal["admin", "blender", "comfyui", "ollama", "containers", "training", "agy", "memory", "memory_relay", "video"]
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "canceled", "timed_out")
 TERMINAL_JOB_STATUSES = {"succeeded", "failed", "canceled", "timed_out"}
 TRAINING_JOB_KINDS = ("assoc_train", "assoc_retriever", "assoc_probe", "custom")
@@ -333,7 +333,7 @@ class JobErrorOut(BaseModel):
 class JobOut(BaseModel):
     id: str
     key_id: str
-    kind: Literal["blender", "comfyui", "assoc_train", "assoc_retriever", "assoc_probe", "custom"]
+    kind: Literal["blender", "comfyui", "video", "assoc_train", "assoc_retriever", "assoc_probe", "custom"]
     status: Literal["queued", "running", "succeeded", "failed", "canceled", "timed_out"]
     created_at: str
     started_at: str | None
@@ -1058,3 +1058,252 @@ class TrainingJobCreateRequest(BaseModel):
         if total > 16384:
             raise ValueError("script_args 总长度不能超过 16384 字符")
         return v
+
+
+_VIDEO_BITRATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)\s*$")
+_VIDEO_SIZE_RE = re.compile(r"^(\d+)[xX:](\d+)$")
+_VIDEO_PRESET_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+_VIDEO_PIX_FMT_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+_VIDEO_EXPR_RE = re.compile(r"^[A-Za-z0-9_+\-*/().,\s]{1,64}$")
+
+VIDEO_POSITION_ALIASES = {
+    "top-left": "top-left",
+    "tl": "top-left",
+    "top-center": "top-center",
+    "tc": "top-center",
+    "top-right": "top-right",
+    "tr": "top-right",
+    "center-left": "center-left",
+    "cl": "center-left",
+    "center": "center",
+    "c": "center",
+    "center-right": "center-right",
+    "cr": "center-right",
+    "bottom-left": "bottom-left",
+    "bl": "bottom-left",
+    "bottom-center": "bottom-center",
+    "bc": "bottom-center",
+    "bottom-right": "bottom-right",
+    "br": "bottom-right",
+}
+
+
+def _validate_video_rel_path(value: str, field_name: str) -> str:
+    if not value or "\x00" in value or "\\" in value:
+        raise ValueError(f"{field_name} 包含非法字符")
+    if value.startswith("/"):
+        raise ValueError(f"{field_name} 不允许绝对路径")
+    parts = [p for p in value.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"{field_name} 不允许路径穿越")
+    return "/".join(parts)
+
+
+def _validate_video_even_size(value: str, field_name: str, *, min_dim: int = 16) -> str:
+    m = _VIDEO_SIZE_RE.match(value.strip())
+    if not m:
+        raise ValueError(f"{field_name} 格式应为 WxH")
+    w, h = int(m.group(1)), int(m.group(2))
+    if w < min_dim or h < min_dim or w % 2 != 0 or h % 2 != 0:
+        raise ValueError(f"{field_name} 必须为不小于 {min_dim} 的偶数")
+    return f"{w}x{h}"
+
+
+def _validate_video_bitrate(value: str, field_name: str) -> str:
+    s = value.strip()
+    m = _VIDEO_BITRATE_RE.match(s)
+    if not m:
+        raise ValueError(f"{field_name} 格式无效（示例：16M、8000k）")
+    num = float(m.group(1))
+    if not math.isfinite(num) or num <= 0:
+        raise ValueError(f"{field_name} 必须大于 0")
+    return s
+
+
+class VideoParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    op: Literal["transcode", "cut", "concat", "overlay"]
+    codec: Literal["h264", "hevc", "av1", "copy"] = "h264"
+    quality: Literal["draft", "standard", "high", "master"] = "high"
+    bitrate: str | None = None
+    cq: int | None = Field(default=None, ge=0, le=51)
+    preset: str | None = None
+    audio: Literal["aac", "copy", "none"] = "aac"
+    audio_bitrate: str | None = None
+    backend: Literal["auto", "cuda", "cpu"] = "auto"
+    gpu: int = Field(default=0, ge=0, le=16)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+
+    scale: str | None = None
+    height: int | None = Field(default=None, ge=16, le=16384)
+    fps: float | None = Field(default=None, gt=0, le=240)
+    pix_fmt: str | None = None
+    start: float | None = Field(default=None, ge=0)
+    duration: float | None = Field(default=None, gt=0)
+    end: float | None = Field(default=None, gt=0)
+
+    inputs: list[str] | None = None
+    concat_copy: bool = Field(default=False, alias="copy")
+    size: str | None = None
+
+    position: str | None = None
+    xy: str | None = None
+    margin: int = Field(default=24, ge=0, le=10000)
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    overlay_name: str | None = None
+
+    @field_validator("bitrate")
+    @classmethod
+    def _check_bitrate(cls, v: str | None) -> str | None:
+        return None if v is None else _validate_video_bitrate(v, "bitrate")
+
+    @field_validator("audio_bitrate")
+    @classmethod
+    def _check_audio_bitrate(cls, v: str | None) -> str | None:
+        return None if v is None else _validate_video_bitrate(v, "audio_bitrate")
+
+    @field_validator("preset")
+    @classmethod
+    def _check_preset(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not _VIDEO_PRESET_RE.match(s):
+            raise ValueError("preset 格式无效")
+        return s
+
+    @field_validator("pix_fmt")
+    @classmethod
+    def _check_pix_fmt(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not _VIDEO_PIX_FMT_RE.match(s):
+            raise ValueError("pix_fmt 格式无效")
+        return s
+
+    @field_validator("fps", "start", "duration", "end", "opacity")
+    @classmethod
+    def _check_video_floats(cls, v: float | None, info) -> float | None:
+        if v is None:
+            return None
+        return _check_finite(v, info.field_name)
+
+    @field_validator("height")
+    @classmethod
+    def _check_even_height(cls, v: int | None) -> int | None:
+        if v is not None and v % 2 != 0:
+            raise ValueError("height 必须为偶数")
+        return v
+
+    @field_validator("size")
+    @classmethod
+    def _check_size(cls, v: str | None) -> str | None:
+        return None if v is None else _validate_video_even_size(v, "size", min_dim=16)
+
+    @field_validator("position")
+    @classmethod
+    def _check_position(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip().lower()
+        canonical = VIDEO_POSITION_ALIASES.get(s)
+        if not canonical:
+            raise ValueError(f"不支持的位置: {v}")
+        return canonical
+
+    @field_validator("xy")
+    @classmethod
+    def _check_xy(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        parts = v.split(":")
+        if len(parts) != 2:
+            raise ValueError("xy 格式应为 'x_expr:y_expr'")
+        p0, p1 = parts[0].strip(), parts[1].strip()
+        if not p0 or not p1 or not _VIDEO_EXPR_RE.match(p0) or not _VIDEO_EXPR_RE.match(p1):
+            raise ValueError("xy 表达式包含不支持的字符或为空")
+        return f"{p0}:{p1}"
+
+    @field_validator("inputs")
+    @classmethod
+    def _check_inputs(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        if len(v) > 100:
+            raise ValueError("inputs 最多允许 100 项")
+        return [_validate_video_rel_path(item, "inputs") for item in v]
+
+    @field_validator("overlay_name")
+    @classmethod
+    def _check_overlay_name(cls, v: str | None) -> str | None:
+        return None if v is None else _validate_video_rel_path(v, "overlay_name")
+
+    @model_validator(mode="after")
+    def _validate_video_combinations(self) -> "VideoParams":
+        if self.bitrate is not None and self.cq is not None:
+            raise ValueError("bitrate 与 cq 互斥")
+        if self.codec == "copy" and self.op != "transcode":
+            raise ValueError("codec=copy 仅适用于 op=transcode")
+        if self.codec == "h264" and self.pix_fmt and "10" in self.pix_fmt and self.backend == "cuda":
+            raise ValueError("h264_nvenc 不支持 10-bit pix_fmt，请改用 hevc 或 backend=cpu")
+
+        if self.op == "transcode":
+            if self.scale is not None and self.height is not None:
+                raise ValueError("scale 与 height 互斥")
+            if self.scale is not None:
+                self.scale = _validate_video_even_size(self.scale, "scale", min_dim=16)
+            if self.codec == "copy" and (
+                self.scale is not None
+                or self.height is not None
+                or self.fps is not None
+                or self.pix_fmt is not None
+            ):
+                raise ValueError("codec=copy 不可与 scale/height/fps/pix_fmt 同时使用")
+        elif self.op == "cut":
+            if self.duration is not None and self.end is not None:
+                raise ValueError("duration 与 end 互斥")
+            if self.duration is None and self.end is None:
+                raise ValueError("op=cut 必须提供 duration 或 end")
+            eff_start = self.start or 0.0
+            if self.end is not None and self.end <= eff_start:
+                raise ValueError("end 必须大于 start")
+        elif self.op == "concat":
+            if not self.inputs or len(self.inputs) < 2:
+                raise ValueError("op=concat 至少需要 2 个 inputs")
+        elif self.op == "overlay":
+            if self.end is not None and self.duration is not None:
+                raise ValueError("end 与 duration 互斥")
+            if self.start is not None and self.end is not None and self.end <= self.start:
+                raise ValueError("end 必须大于 start")
+            if self.scale is not None:
+                s = self.scale.strip()
+                size_m = _VIDEO_SIZE_RE.match(s)
+                if size_m:
+                    w, h = int(size_m.group(1)), int(size_m.group(2))
+                    if w < 2 or h < 2 or w % 2 != 0 or h % 2 != 0:
+                        raise ValueError("overlay scale 尺寸必须为不小于 2 的偶数")
+                    self.scale = f"{w}x{h}"
+                elif ":" in s:
+                    p0, p1 = s.split(":", 1)
+                    try:
+                        w, h = int(p0), int(p1)
+                    except ValueError as exc:
+                        raise ValueError("overlay scale 格式无效") from exc
+                    if not (
+                        (w == -2 and h >= 2 and h % 2 == 0)
+                        or (h == -2 and w >= 2 and w % 2 == 0)
+                        or (w >= 2 and h >= 2 and w % 2 == 0 and h % 2 == 0)
+                    ):
+                        raise ValueError("overlay scale 比例参数无效")
+                    self.scale = f"{w}:{h}"
+                else:
+                    try:
+                        factor = float(s)
+                    except ValueError as exc:
+                        raise ValueError("overlay scale 格式无效") from exc
+                    if not math.isfinite(factor) or factor <= 0 or factor > 4.0:
+                        raise ValueError("overlay scale 比例必须在 (0, 4.0] 范围内")
+                    self.scale = s
+        return self

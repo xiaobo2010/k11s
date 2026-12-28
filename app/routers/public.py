@@ -52,6 +52,8 @@ async def service_info(request: Request) -> Response:
                 "capabilities": "/v1/capabilities",
                 "blender_jobs": "/v1/blender/jobs",
                 "comfyui_jobs": "/v1/comfyui/jobs",
+                "video_jobs": "/v1/video/jobs",
+                "video_capabilities": "/v1/video/capabilities",
                 "jobs": "/v1/jobs",
                 "containers": "/v1/containers",
                 "training_jobs": "/v1/training/jobs",
@@ -101,6 +103,11 @@ async def get_capabilities(
             },
             "comfyui": {
                 "submit": "POST /v1/comfyui/jobs",
+            },
+            "video": {
+                "submit": "POST /v1/video/jobs",
+                "capabilities": "GET /v1/video/capabilities",
+                "ops": ["transcode", "cut", "concat", "overlay"],
             },
             "ollama": {
                 "readonly_get": sorted(f"/v1/ollama{p}" for p in READONLY_GET_PATHS),

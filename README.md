@@ -28,6 +28,7 @@
 |---|---|
 | Blender 无头渲染 | Docker 隔离（`--network none` + `--gpus all`）执行 `.blend` 渲染，AgX 色彩管理，支持 `PNG` / `JPEG` / `OPEN_EXR` 帧序列与可选的 ffmpeg NVENC 编码 |
 | ComfyUI 工作流 | 上传工作流与输入文件，提交、轮询、超时中断与产物回收；按需拉起并在结束后释放显存 |
+| 视频处理（ffmpeg NVENC） | 宿主机 `ffmpeg` CUDA/NVENC 执行 `transcode` / `cut` / `concat` / `overlay` 作业，输出 `result.mp4` 与 `video.log`，复用全局 GPU 租约与配额 |
 | Ollama / llama.cpp | 白名单下的原生与 OpenAI 兼容推理代理、流式透传、推理结束自动卸载；支持实验性推理参数注入 |
 | llama-assoc / k11s CLI | `/v1/llama-assoc/infer`（token ID）与 `/v1/llama-assoc/chat`（文本 prompt，网关 tokenize/decode、多模型切换、采样与 EOS 提前停止）；配套 `cli/k11s.py` 命令行 TUI 支持本地 llama.cpp 或远端 k11s 网关 |
 | 受管容器 | 镜像白名单、CPU/内存/GPU 配额账本、幂等控制、端口发布与受鉴权代理、日志、空闲休眠与自动销毁 |
@@ -81,6 +82,7 @@ flowchart LR
   LocalRelay["本机回源服务"] -->|主动长轮询| Edge
   LocalRelay --> Memory["本机记忆桥"]
   Jobs --> Blender["Blender 渲染<br/>Docker + ffmpeg NVENC"]
+  Jobs --> Video["视频处理<br/>宿主机 ffmpeg NVENC"]
   Jobs --> ComfyUI["ComfyUI"]
   Jobs --> Ollama["Ollama / llama.cpp"]
   Jobs --> Containers["受管 Docker 容器"]
@@ -163,6 +165,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8787 --workers 1
 | 本机回源 | `/v1/memory/relay/next`、`/v1/memory/relay/reply` | Bearer + `memory_relay` scope |
 | Blender | `POST /v1/blender/jobs` | Bearer + `blender` scope |
 | ComfyUI | `POST /v1/comfyui/jobs` | Bearer + `comfyui` scope |
+| 视频处理 | `POST /v1/video/jobs`、`GET /v1/video/capabilities` | Bearer + `video` scope（仅管理员授予） |
 | 统一任务 | `/v1/jobs`、`/v1/jobs/{id}`、`/v1/jobs/{id}/cancel`、`/v1/jobs/{id}/artifacts/{name}`、`/v1/jobs/{id}/artifacts.zip` | Bearer |
 | Ollama 代理 | `/v1/ollama/*`（只读 GET 白名单 + 推理 POST 白名单） | Bearer + `ollama` scope |
 | llama-assoc | `/v1/llama-assoc/infer`、`/v1/llama-assoc/chat`、`/v1/llama-assoc/models` | Bearer + `ollama` scope |
@@ -204,6 +207,20 @@ curl -sS -X POST https://gpu.example.com/v1/comfyui/jobs \
   -H "Authorization: Bearer gpuk_xxx" \
   -F 'workflow={"3":{"class_type":"KSampler","inputs":{}}}' \
   -F "files=@input.png"
+```
+
+### 提交视频处理任务（ffmpeg NVENC）
+
+`video` scope 仅可由管理员授予（普通用户不能通过 SSO 自助申请）。上传字节总量（`input` + 可选 `overlay`）受 Key 的 `max_upload_bytes` 限制，任务复用全局 FIFO GPU 租约，产物固定为 `result.mp4` 与 `video.log`（总大小受 `MAX_OUTPUT_BYTES` 限制）。共享 RTX 4090 时网关与 acemusic 之间无仲裁，提交视频任务前需先停止 acemusic。
+
+- `GET /v1/video/capabilities`：返回支持的 `ops`、`ffmpeg` 版本、编码器探测结果、GPU 信息、当前 Key 限额与画质档位。
+- `POST /v1/video/jobs`（`multipart/form-data`）：`input`（必填；`transcode`/`cut`/`overlay` 传视频文件，`concat` 传 `.zip`/`.tar.gz`/`.tgz` 归档；`overlay` 未传独立 `overlay` 文件时也可传包含主片与叠加物的归档）、`overlay`（可选，图片或视频）、`params`（必填 JSON 字符串，含 `op` 与对应参数）。
+
+```bash
+curl -sS -X POST https://gpu.example.com/v1/video/jobs \
+  -H "Authorization: Bearer gpuk_xxx" \
+  -F "input=@input.mp4" \
+  -F 'params={"op":"transcode","codec":"h264","quality":"high","scale":"1280x720"}'
 ```
 
 ### 文件上传/下载自动打包压缩
@@ -629,6 +646,7 @@ k11s/
 │   ├── backends/
 │   │   ├── systemd.py       # systemctl 启停封装、nvidia-smi 只读探测
 │   │   ├── blender.py       # Docker 渲染与 ffmpeg NVENC 编码
+│   │   ├── video.py         # 宿主机 ffmpeg NVENC 视频处理（transcode/cut/concat/overlay）
 │   │   ├── comfyui.py       # ComfyUI 上传、提交、轮询、中断与产物回收
 │   │   ├── ollama.py        # Ollama 白名单代理、流式透传与模型卸载
 │   │   ├── llama_assoc.py   # llama-assoc 子进程、多模型切换、采样与 tokenize/decode
@@ -644,6 +662,7 @@ k11s/
 │   │   ├── containers.py    # /v1/containers* 容器托管 Bearer 接口
 │   │   ├── training.py      # /v1/training/* 与 /v1/admin/training/* 训练接口
 │   │   ├── blender.py       # POST /v1/blender/jobs
+│   │   ├── video.py         # POST /v1/video/jobs, GET /v1/video/capabilities
 │   │   ├── comfyui.py       # POST /v1/comfyui/jobs
 │   │   ├── llama_assoc.py   # /v1/llama-assoc/* 推理与模型列表
 │   │   └── ollama.py        # /v1/ollama/* 白名单代理
@@ -693,6 +712,7 @@ k11s/
 - 必须以单 worker（`--workers 1`）运行，因为全局 GPU 租约锁与任务队列位于进程内存中，多 worker 会破坏互斥与队列状态。
 - Blender 宿主机目录挂载依赖 `BLENDER_CONTAINER_USER`（默认当前进程 `uid:gid`）对 `GPU_GATEWAY_DATA_DIR` 具备读写权限，同时 `gpugw` 用户需要有执行 `docker` 命令的权限（属于 `docker` 组）。
 - `ffmpeg` NVENC 转码默认匹配 `render_%04d.png` 或 `render_%04d.jpg` 文件序列，如果 `.blend` 文件本身或 `step` 参数跳帧导致序列号不连续，可能影响编码结果。
+- `video` 后端直接调用宿主机 `ffmpeg`/`ffprobe`，与 acemusic 等外部 GPU 服务无仲裁机制，调用前需确认 GPU 空闲；`video` 产物总大小同样受 `MAX_OUTPUT_BYTES` 限制。
 
 ## 许可证
 
