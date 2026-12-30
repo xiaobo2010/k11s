@@ -2,7 +2,8 @@
 # 属主 k11s-drive:k11s-drive，权限 0600。不要把真实 client_secret、token 提交到仓库。
 [gdrive]
 type = drive
-scope = drive.file
+# 完整 Drive 权限，可访问账号下全部云端硬盘文件；OAuth 凭据只放 OCI-ARM /etc/k11s-drive/rclone.conf（0600）
+scope = drive
 # client_id = <oauth-client-id>
 # client_secret = <oauth-client-secret>
 # token = <rclone-oauth-token-json>

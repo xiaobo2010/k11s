@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from services.drive_gateway import DriveConfig, create_server
+from services.drive_gateway import DriveConfig, _remote_target, create_server
 
 FAKE_RCLONE = r'''#!/usr/bin/env python3
 import json
@@ -281,6 +281,17 @@ def test_missing_auth_or_backend_config(tmp_path: Path):
         assert status == 503 and body["error"]["code"] == "drive_not_configured"
     finally:
         gw.close()
+
+
+def test_full_drive_root_target(tmp_path: Path):
+    cfg = DriveConfig()
+    assert cfg.remote_root == "gdrive:"
+    assert _remote_target(cfg, "") == "gdrive:"
+    assert _remote_target(cfg, "docs/a.txt") == "gdrive:docs/a.txt"
+    sub = dataclasses.replace(cfg, remote_root="gdrive:k11s-files")
+    assert _remote_target(sub, "docs/a.txt") == "gdrive:k11s-files/docs/a.txt"
+    env_cfg = DriveConfig.from_env({})
+    assert env_cfg.remote_root == "gdrive:"
 
 
 def test_download_too_large_is_rejected(tmp_path: Path):

@@ -38,7 +38,7 @@ class DriveConfig:
     port: int = 8788
     rclone_bin: str = "rclone"
     rclone_config: str = "/etc/k11s-drive/rclone.conf"
-    remote_root: str = "gdrive:k11s-files"
+    remote_root: str = "gdrive:"
     token_file: str = "/etc/k11s-drive/token"
     staging_dir: str = "/var/lib/k11s-drive/staging"
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
@@ -55,7 +55,7 @@ class DriveConfig:
             raise ValueError("K11S_DRIVE_RCLONE_TIMEOUT 必须大于 0")
         remote_name, sep, remote_sub = self.remote_root.partition(":")
         if not sep or not REMOTE_NAME_RE.match(remote_name):
-            raise ValueError("K11S_DRIVE_REMOTE_ROOT 必须形如 gdrive:k11s-files")
+            raise ValueError("K11S_DRIVE_REMOTE_ROOT 必须形如 gdrive: 或 gdrive:k11s-files")
         validate_rel_path(remote_sub, allow_root=True)
         if remote_sub and validate_rel_path(remote_sub, allow_root=True) == "":
             raise ValueError("K11S_DRIVE_REMOTE_ROOT 路径无效")
@@ -80,7 +80,7 @@ class DriveConfig:
             rclone_config=source.get(
                 "K11S_DRIVE_RCLONE_CONFIG", "/etc/k11s-drive/rclone.conf"
             ),
-            remote_root=source.get("K11S_DRIVE_REMOTE_ROOT", "gdrive:k11s-files"),
+            remote_root=source.get("K11S_DRIVE_REMOTE_ROOT", "gdrive:"),
             token_file=source.get("K11S_DRIVE_TOKEN_FILE", "/etc/k11s-drive/token"),
             staging_dir=source.get(
                 "K11S_DRIVE_STAGING_DIR", "/var/lib/k11s-drive/staging"
@@ -123,6 +123,8 @@ def validate_rel_path(raw: Any, *, allow_root: bool = False) -> str:
 def _remote_target(cfg: DriveConfig, rel: str) -> str:
     if not rel:
         return cfg.remote_root
+    if cfg.remote_root.endswith(":"):
+        return f"{cfg.remote_root}{rel}"
     return f"{cfg.remote_root}/{rel}"
 
 
